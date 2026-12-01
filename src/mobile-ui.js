@@ -1,19 +1,18 @@
-// Phone layout for the Android app. The desktop renderer runs unchanged
-// underneath (same tabs, panes, edit tools, save pipeline); this module hides
-// its toolbars and puts a small touch chrome around it:
+// Adaptive touch & foldable layout for the Android app. The desktop renderer
+// runs unchanged underneath (same tabs, panes, edit tools, save pipeline); this
+// module hides its toolbars and provides:
 //
-//   - Home: every PDF on the phone, newest first (whatever just arrived from
-//     WhatsApp, mail or a download is on top), plus the documents already open.
-//   - Reader: a slim top bar (home · title · page · search · tools); the page
-//     gets the rest of the screen. Pinch to zoom.
-//   - Tools sheet: every desktop feature, grouped, one tap away.
-//   - While an edit tool is active, a pill at the bottom says what to do and
-//     has Undo / Done.
-//
-// Toolbar buttons are triggered by clicking the (hidden) originals, so the
-// behavior is exactly the desktop app's.
+//   - Folded (cover screen): compact one-handed Home + slim top bar + bottom
+//     Tools sheet + active-tool pill.
+//   - Unfolded (Z Fold / large screen): Bookshelf cover grid on Home, floating
+//     two-page Book Read View with immersive HUD, spread scrubber, reading tones,
+//     quick markup dock, tab pills, and anchored tools popover.
+//   - Tabletop (half-opened horizontal hinge): document in upper half, ergonomic
+//     control deck in lower half.
 import { ICONS } from './icons.js';
 import { EgPdf } from './native-android.js';
+import { DocView } from './viewer.js';
+import { initFoldable } from './foldable.js';
 
 const $ = (id) => document.getElementById(id);
 const svg = (inner) => `<svg viewBox="0 0 24 24" aria-hidden="true">${inner}</svg>`;
@@ -66,17 +65,58 @@ function sourceOf(path) {
   return parts[parts.length - 2] || '';
 }
 
+function readPref(key, fallback) {
+  try {
+    const v = localStorage.getItem(key);
+    return v === null ? fallback : JSON.parse(v);
+  } catch { return fallback; }
+}
+
+function writePref(key, val) {
+  try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
+}
+
 // ---------------------------------------------------------------- init
 
 export function initMobile() {
   const shell = window.egpdfShell;
   const native = window.native;
 
+  let foldAutoBook = readPref('egpdf.foldAutoBook', true);
+  let coverPagePref = readPref('egpdf.coverPage', false);
+  let readTonePref = readPref('egpdf.readTone', 'original');
+  let homeLayoutPref = readPref('egpdf.homeLayout', 'grid');
+  let hudHidden = false;
+  let markupOpen = false;
+  let bookOptsOpen = false;
+
+  const applyReadTone = (tone) => {
+    readTonePref = tone === 'sepia' || tone === 'night' ? tone : 'original';
+    writePref('egpdf.readTone', readTonePref);
+    document.documentElement.classList.remove('read-tone-sepia', 'read-tone-night');
+    if (readTonePref === 'sepia') document.documentElement.classList.add('read-tone-sepia');
+    else if (readTonePref === 'night') document.documentElement.classList.add('read-tone-night');
+    document.querySelectorAll('.m-tone-btn').forEach((b) =>
+      b.classList.toggle('active', b.dataset.tone === readTonePref));
+  };
+  applyReadTone(readTonePref);
+
+  const setHudHidden = (hide) => {
+    hudHidden = !!hide && !homeVisible() && !!shell.getActive()?.view.isBookMode()
+      && !toolActive() && !markupOpen && !bookOptsOpen && !sheetOpen()
+      && $('searchbar').classList.contains('hidden') && !shell.isSidebarVisible();
+    document.body.classList.toggle('m-hud-hidden', hudHidden);
+  };
+
   // ---- top bar -------------------------------------------------------------
   const top = el('header', '', `
     <button id="m-home" class="m-icon" aria-label="Home">${MICONS.home}</button>
+    <div id="m-tabs"></div>
     <div id="m-title"><span id="m-title-text"></span><span id="m-dirty">•</span></div>
     <button id="m-page" aria-label="Go to page"></button>
+    <button id="m-book-toggle" class="m-pill-btn" aria-label="Toggle Book View">${ICONS.book}<span>Book</span></button>
+    <button id="m-markup-btn" class="m-icon" aria-label="Quick markup tools">${ICONS.markup}</button>
+    <button id="m-sidebar-btn" class="m-icon" aria-label="Pages">${ICONS.sidebar}</button>
     <button id="m-search" class="m-icon" aria-label="Search">${ICONS.search}</button>
     <button id="m-more" class="m-icon" aria-label="Tools">${MICONS.more}</button>`);
   top.id = 'm-top';
@@ -93,7 +133,6 @@ export function initMobile() {
     const msg = statusEl.textContent.trim();
     const isErr = !!statusEl.style.color;
     const act = shell.getActive();
-    // the desktop app echoes the file path on every tab switch — not news here
     if (!msg || msg === act?.filePath || msg === act?.title) { hideToast(); return; }
     if (toolActive()) { updatePill(); return; }
     if (msg === lastToast && !toast.classList.contains('hidden')) return;
@@ -102,13 +141,239 @@ export function initMobile() {
     toast.classList.toggle('error', isErr);
     toast.classList.remove('hidden');
     clearTimeout(toastTimer);
-    // progress messages ("Saving…", "OCR — page 2/5…") stay until replaced
     if (!/…$/.test(msg)) toastTimer = setTimeout(hideToast, isErr ? 4500 : 2600);
   }).observe(statusEl, { childList: true, characterData: true, subtree: true, attributes: true });
   function hideToast() { toast.classList.add('hidden'); lastToast = ''; }
   toast.addEventListener('click', hideToast);
 
-  // ---- tools sheet ---------------------------------------------------------
+  // ---- quick markup dock (unfolded) ----------------------------------------
+  const markupDock = el('div', 'hidden', `
+    <div class="m-dock-tools">
+      <button class="m-dock-btn" data-click="tool-highlight" data-tool="highlight">${ICONS.highlight}<span>Highlight</span></button>
+      <button class="m-dock-btn" data-click="tool-text" data-tool="text">${ICONS.text}<span>Text</span></button>
+      <button class="m-dock-btn" data-click="tool-note" data-tool="note">${ICONS.note}<span>Note</span></button>
+      <button class="m-dock-btn" data-click="tool-image" data-tool="image">${ICONS.image}<span>Image</span></button>
+      <button class="m-dock-btn" data-click="tool-whiteout" data-tool="whiteout">${ICONS.whiteout}<span>Whiteout</span></button>
+      <button class="m-dock-btn" data-click="tool-redact" data-tool="redact">${ICONS.redact}<span>Redact</span></button>
+      <button class="m-dock-btn" data-click="tool-ocrarea" data-tool="ocrarea">${ICONS.ocrarea}<span>OCR Area</span></button>
+    </div>
+    <div class="m-dock-sep"></div>
+    <div class="m-dock-actions">
+      <button class="m-dock-btn" data-click="btn-undo">${ICONS.undo}<span>Undo</span></button>
+      <button class="m-dock-btn" data-click="btn-save">${ICONS.save}<span>Save</span></button>
+      <button class="m-dock-close m-icon" aria-label="Close markup dock">${MICONS.close}</button>
+    </div>`);
+  markupDock.id = 'm-markup-dock';
+  document.body.appendChild(markupDock);
+
+  const setMarkupOpen = (on) => {
+    markupOpen = !!on && !!shell.getActive();
+    markupDock.classList.toggle('hidden', !markupOpen);
+    $('m-markup-btn').classList.toggle('active', markupOpen);
+    if (markupOpen) setHudHidden(false);
+    syncDockTools();
+  };
+  function syncDockTools() {
+    const activeTool = document.querySelector('#tools-group .tool.active')?.dataset.tool || 'select';
+    markupDock.querySelectorAll('.m-dock-btn[data-tool]').forEach((b) =>
+      b.classList.toggle('active', b.dataset.tool === activeTool));
+  }
+  markupDock.addEventListener('click', (e) => {
+    const closeBtn = e.target.closest('.m-dock-close');
+    if (closeBtn) { setMarkupOpen(false); return; }
+    const btn = e.target.closest('.m-dock-btn[data-click]');
+    if (btn) $(btn.dataset.click)?.click();
+  });
+
+  // ---- book bottom bar + options popover -----------------------------------
+  const bookBar = el('div', 'hidden', `
+    <button id="m-book-prev" class="m-book-nav" aria-label="Previous spread">${ICONS.chevronLeft}</button>
+    <div id="m-book-scrub-wrap">
+      <div id="m-book-scrub-tip" class="hidden"></div>
+      <input id="m-book-scrub" type="range" min="0" max="0" value="0" aria-label="Book pages" />
+    </div>
+    <button id="m-book-info" aria-label="Jump to page">1–2 / 1</button>
+    <button id="m-book-settings" class="m-icon" aria-label="Reading options">${ICONS.tone}</button>
+    <button id="m-book-next" class="m-book-nav" aria-label="Next spread">${ICONS.chevronRight}</button>`);
+  bookBar.id = 'm-book-bar';
+  document.body.appendChild(bookBar);
+
+  const bookOpts = el('div', 'hidden', `
+    <div class="m-opt-section">
+      <div class="m-opt-label">Page pairing</div>
+      <div class="m-seg">
+        <button class="m-seg-btn" data-cover="0">${ICONS.book}<span>1–2, 3–4</span></button>
+        <button class="m-seg-btn" data-cover="1">${ICONS.cover}<span>Cover 1, 2–3</span></button>
+      </div>
+    </div>
+    <div class="m-opt-section">
+      <div class="m-opt-label">Paper tone</div>
+      <div class="m-tone-row">
+        <button class="m-tone-btn" data-tone="original"><span class="m-swatch m-sw-orig"></span>Original</button>
+        <button class="m-tone-btn" data-tone="sepia"><span class="m-swatch m-sw-sepia"></span>Sepia</button>
+        <button class="m-tone-btn" data-tone="night"><span class="m-swatch m-sw-night"></span>Night</button>
+      </div>
+    </div>
+    <label class="m-opt-switch">
+      <span>Auto Book view when unfolded</span>
+      <input type="checkbox" id="m-opt-autobook" />
+    </label>`);
+  bookOpts.id = 'm-book-opts';
+  document.body.appendChild(bookOpts);
+
+  const setBookOptsOpen = (on) => {
+    bookOptsOpen = !!on;
+    bookOpts.classList.toggle('hidden', !bookOptsOpen);
+    $('m-book-settings').classList.toggle('active', bookOptsOpen);
+    if (bookOptsOpen) {
+      setHudHidden(false);
+      syncBookOpts();
+    }
+  };
+  function syncBookOpts() {
+    const cover = !!shell.getCoverPage();
+    bookOpts.querySelectorAll('.m-seg-btn').forEach((b) =>
+      b.classList.toggle('active', (b.dataset.cover === '1') === cover));
+    applyReadTone(readTonePref);
+    $('m-opt-autobook').checked = !!foldAutoBook;
+  }
+  bookOpts.addEventListener('click', (e) => {
+    const seg = e.target.closest('.m-seg-btn');
+    if (seg) {
+      coverPagePref = seg.dataset.cover === '1';
+      writePref('egpdf.coverPage', coverPagePref);
+      shell.setCoverPage(coverPagePref);
+      syncBookOpts();
+      updateBookBar();
+      return;
+    }
+    const toneBtn = e.target.closest('.m-tone-btn');
+    if (toneBtn) {
+      applyReadTone(toneBtn.dataset.tone);
+    }
+  });
+  $('m-opt-autobook').addEventListener('change', (e) => {
+    foldAutoBook = !!e.target.checked;
+    writePref('egpdf.foldAutoBook', foldAutoBook);
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (bookOptsOpen && !e.target.closest('#m-book-opts') && !e.target.closest('#m-book-settings')) {
+      setBookOptsOpen(false);
+    }
+  });
+
+  $('m-book-prev').addEventListener('click', () => shell.getActive()?.view.stepPage(-1));
+  $('m-book-next').addEventListener('click', () => shell.getActive()?.view.stepPage(1));
+  $('m-book-settings').addEventListener('click', () => setBookOptsOpen(!bookOptsOpen));
+  $('m-book-info').addEventListener('click', () => $('m-page').click());
+
+  const scrub = $('m-book-scrub');
+  const scrubTip = $('m-book-scrub-tip');
+  let scrubbing = false;
+  const spreadText = (sp, totalPages) => {
+    if (!sp) return '';
+    const [l, r] = sp;
+    if (l && r) return `Pages ${l}–${r} / ${totalPages}`;
+    return `Page ${l || r} / ${totalPages}`;
+  };
+  scrub.addEventListener('input', () => {
+    const tab = shell.getActive();
+    if (!tab || !tab.view.isBookMode()) return;
+    scrubbing = true;
+    const idx = parseInt(scrub.value, 10) || 0;
+    const sp = tab.view.spreads[idx];
+    if (sp) {
+      scrubTip.textContent = spreadText(sp, tab.pdf.numPages).replace(/ \/ \d+$/, '');
+      scrubTip.classList.remove('hidden');
+      const pct = scrub.max > 0 ? idx / scrub.max : 0;
+      scrubTip.style.left = `calc(${pct * 100}% )`;
+    }
+    tab.view.goToSpread(idx, 0);
+  });
+  const endScrub = () => {
+    if (!scrubbing) return;
+    scrubbing = false;
+    scrubTip.classList.add('hidden');
+  };
+  scrub.addEventListener('change', endScrub);
+  scrub.addEventListener('pointerup', endScrub);
+  scrub.addEventListener('pointercancel', endScrub);
+
+  function updateBookBar() {
+    const tab = shell.getActive();
+    const isBook = !!tab && tab.view.isBookMode() && !homeVisible()
+      && !document.documentElement.classList.contains('fold-tabletop') && !toolActive();
+    document.body.classList.toggle('m-book-mode', !!tab && tab.view.isBookMode() && !homeVisible());
+    bookBar.classList.toggle('hidden', !isBook);
+    if (!isBook) {
+      if (bookOptsOpen) setBookOptsOpen(false);
+      if (hudHidden) setHudHidden(false);
+      return;
+    }
+    const sp = tab.view.getCurrentSpread();
+    $('m-book-prev').disabled = !tab.view.canStep(-1);
+    $('m-book-next').disabled = !tab.view.canStep(1);
+    scrub.max = Math.max(0, sp.total - 1);
+    if (!scrubbing) scrub.value = sp.index;
+    $('m-book-info').textContent = `${sp.label} / ${tab.pdf.numPages}`;
+    scrub.disabled = sp.total <= 1;
+  }
+
+  // ---- tabletop / flex mode control deck -----------------------------------
+  const flexDeck = el('div', 'hidden', `
+    <div class="m-flex-nav">
+      <button id="m-flex-prev" class="m-flex-big">${ICONS.chevronLeft}<span>Prev</span></button>
+      <div class="m-flex-center">
+        <div id="m-flex-page">1 / 1</div>
+        <div class="m-flex-zoom-row">
+          <button id="m-flex-zout" aria-label="Zoom out">${ICONS.zoomout}</button>
+          <button id="m-flex-fit">Fit</button>
+          <button id="m-flex-zin" aria-label="Zoom in">${ICONS.zoomin}</button>
+        </div>
+      </div>
+      <button id="m-flex-next" class="m-flex-big"><span>Next</span>${ICONS.chevronRight}</button>
+    </div>
+    <div class="m-flex-tools">
+      <button class="m-flex-act" data-click="tool-highlight">${ICONS.highlight}<span>Highlight</span></button>
+      <button class="m-flex-act" data-click="tool-note">${ICONS.note}<span>Comment</span></button>
+      <button class="m-flex-act" data-click="m-search">${ICONS.search}<span>Search</span></button>
+      <button class="m-flex-act" data-click="btn-sidebar">${ICONS.sidebar}<span>Pages</span></button>
+      <button class="m-flex-act" data-click="btn-save">${ICONS.save}<span>Save</span></button>
+    </div>`);
+  flexDeck.id = 'm-flex-deck';
+  document.body.appendChild(flexDeck);
+
+  $('m-flex-prev').addEventListener('click', () => shell.getActive()?.view.stepPage(-1));
+  $('m-flex-next').addEventListener('click', () => shell.getActive()?.view.stepPage(1));
+  $('m-flex-zout').addEventListener('click', () => {
+    const t = shell.getActive();
+    if (t) t.view.setZoom(t.view.scale / 1.15);
+  });
+  $('m-flex-zin').addEventListener('click', () => {
+    const t = shell.getActive();
+    if (t) t.view.setZoom(t.view.scale * 1.15);
+  });
+  $('m-flex-fit').addEventListener('click', () => {
+    const t = shell.getActive();
+    if (t) t.view.setZoom(t.view.computeFitScale(), true);
+  });
+  flexDeck.addEventListener('click', (e) => {
+    const b = e.target.closest('.m-flex-act[data-click]');
+    if (b) $(b.dataset.click)?.click();
+  });
+
+  function updateFlexDeck() {
+    const isTabletop = document.documentElement.classList.contains('fold-tabletop');
+    const tab = shell.getActive();
+    const show = isTabletop && !!tab && !homeVisible();
+    flexDeck.classList.toggle('hidden', !show);
+    if (!show) return;
+    $('m-flex-prev').disabled = !tab.view.canStep(-1);
+    $('m-flex-next').disabled = !tab.view.canStep(1);
+    $('m-flex-page').textContent = `${tab.view.currentPageNum} / ${tab.pdf.numPages}`;
+  }
+
+  // ---- tools sheet / popover -----------------------------------------------
   const share = async () => {
     const tab = shell.getActive();
     if (!tab) return;
@@ -121,6 +386,14 @@ export function initMobile() {
     } catch (e) {
       shell.setStatus(`Could not share: ${e.message || e}`, true);
     }
+  };
+  const toggleBookAction = () => {
+    const tab = shell.getActive();
+    if (!tab) return;
+    const nextBook = !tab.view.isBookMode();
+    tab._manualScroll = !nextBook;
+    if (nextBook) tab.view.coverPage = coverPagePref;
+    shell.setViewMode(nextBook ? 'book' : 'scroll');
   };
   const SECTIONS = [
     ['File', [
@@ -148,6 +421,7 @@ export function initMobile() {
       ['btn-ocr', 'ocr', 'Make searchable (OCR)'],
     ]],
     ['View', [
+      [toggleBookAction, ICONS.book, 'Book view', { bookToggle: true }],
       ['btn-fit', 'fit', 'Fit width'],
       ['btn-split', 'split', 'Two documents'],
       ['btn-compare', 'compare', 'Compare'],
@@ -180,11 +454,15 @@ export function initMobile() {
   sheet.addEventListener('click', (e) => { if (e.target === sheet) closeSheet(); });
 
   function openSheet() {
-    const has = !!shell.getActive();
+    const act = shell.getActive();
+    const has = !!act;
     for (const { b, opts, id } of sheetItems) {
       b.disabled = !has && !opts.always;
-      b.classList.toggle('active', !!id && $(id)?.classList.contains('active'));
+      if (opts.bookToggle) b.classList.toggle('active', !!act?.view.isBookMode());
+      else b.classList.toggle('active', !!id && $(id)?.classList.contains('active'));
     }
+    setBookOptsOpen(false);
+    setHudHidden(false);
     sheet.classList.remove('hidden');
   }
   function closeSheet() { sheet.classList.add('hidden'); }
@@ -199,7 +477,6 @@ export function initMobile() {
     <button id="m-pill-done">Done</button>`);
   pill.id = 'm-pill';
   document.body.appendChild(pill);
-  // the text tool's font + size pickers live in the pill on a phone
   $('m-pill-fields').append($('text-font'), $('text-size'));
   $('m-pill-undo').addEventListener('click', () => shell.undo());
   $('m-pill-done').addEventListener('click', () => $('tool-select').click());
@@ -213,7 +490,10 @@ export function initMobile() {
     const textSel = $('text-size').classList.contains('visible');
     pill.classList.toggle('hidden', !t && !textSel);
     document.body.classList.toggle('m-tool-on', !!t);
+    syncDockTools();
+    updateBookBar();
     if (!t && !textSel) return;
+    setHudHidden(false);
     $('m-pill-icon').innerHTML = t ? t.innerHTML : ICONS.text;
     $('m-pill-text').textContent = t ? statusEl.textContent.replace(/^Click/, 'Tap') : '';
   }
@@ -222,27 +502,81 @@ export function initMobile() {
   }
 
   // ---- reader chrome -------------------------------------------------------
+  function renderTopTabs() {
+    const tabsBox = $('m-tabs');
+    const tabs = shell.getTabs();
+    const act = shell.getActive();
+    const showTabs = tabs.length > 1 && foldable.isUnfolded();
+    tabsBox.classList.toggle('hidden', !showTabs);
+    $('m-title').classList.toggle('hidden', showTabs);
+    if (!showTabs) {
+      tabsBox.replaceChildren();
+      return;
+    }
+    tabsBox.replaceChildren();
+    for (const tab of tabs) {
+      const pillBtn = el('div', 'm-top-tab' + (tab === act ? ' active' : ''), `
+        <span class="m-top-tab-dot"></span>
+        <span class="m-top-tab-name"></span>
+        <button class="m-top-tab-x" aria-label="Close tab">${MICONS.close}</button>`);
+      pillBtn.querySelector('.m-top-tab-dot').style.display = shell.isDirty(tab) ? '' : 'none';
+      pillBtn.querySelector('.m-top-tab-name').textContent = tab.title.replace(/\.pdf$/i, '');
+      pillBtn.addEventListener('click', (e) => {
+        if (e.target.closest('.m-top-tab-x')) {
+          shell.closeTab(tab);
+          return;
+        }
+        shell.activateTab(tab);
+      });
+      tabsBox.appendChild(pillBtn);
+    }
+  }
+
   function updateTop() {
     const tab = shell.getActive();
+    const isBook = !!tab?.view.isBookMode();
     const title = tab ? tab.title.replace(/\.pdf$/i, '') : '';
-    const page = tab ? `${$('page-input').value} / ${tab.pdf.numPages}` : '';
+    let page = '';
+    if (tab) {
+      page = isBook
+        ? `${tab.view.getCurrentSpread().label} / ${tab.pdf.numPages}`
+        : `${$('page-input').value} / ${tab.pdf.numPages}`;
+    }
     if ($('m-title-text').textContent !== title) $('m-title-text').textContent = title;
     if ($('m-page').textContent !== page) $('m-page').textContent = page;
     $('m-dirty').style.visibility = tab && shell.isDirty(tab) ? 'visible' : 'hidden';
-    for (const id of ['m-search', 'm-page']) $(id).disabled = !tab;
+    for (const id of ['m-search', 'm-page', 'm-book-toggle', 'm-markup-btn', 'm-sidebar-btn']) {
+      $(id).disabled = !tab;
+    }
+    const bt = $('m-book-toggle');
+    bt.classList.toggle('active', isBook);
+    bt.innerHTML = `${isBook ? ICONS.scroll : ICONS.book}<span>${isBook ? 'Scroll' : 'Book'}</span>`;
+    $('m-sidebar-btn').classList.toggle('active', shell.isSidebarVisible());
+    renderTopTabs();
+    updateBookBar();
+    updateFlexDeck();
   }
   new MutationObserver(updateTop).observe($('page-input'), { attributes: true });
   $('page-input').addEventListener('input', updateTop);
-  // page-input's value is set as a property, which no observer sees
   setInterval(() => { if (!homeVisible()) updateTop(); }, 400);
 
   $('m-home').addEventListener('click', () => showHome(true));
   $('m-more').addEventListener('click', () => (sheetOpen() ? closeSheet() : openSheet()));
-  $('m-search').addEventListener('click', () => shell.toggleSearch($('searchbar').classList.contains('hidden')));
+  $('m-search').addEventListener('click', () => {
+    const open = $('searchbar').classList.contains('hidden');
+    shell.toggleSearch(open);
+    if (open) setHudHidden(false);
+  });
+  $('m-book-toggle').addEventListener('click', toggleBookAction);
+  $('m-markup-btn').addEventListener('click', () => setMarkupOpen(!markupOpen));
+  $('m-sidebar-btn').addEventListener('click', () => {
+    shell.toggleSidebar();
+    updateTop();
+  });
   $('m-page').addEventListener('click', () => {
     const tab = shell.getActive();
     if (!tab) return;
-    const v = prompt(`Go to page (1–${tab.pdf.numPages})`, $('page-input').value);
+    const v = prompt(`Go to page (1–${tab.pdf.numPages})`, String(tab.view.currentPageNum));
     const n = parseInt(v, 10);
     if (n >= 1) tab.view.scrollToPage(n);
   });
@@ -251,8 +585,6 @@ export function initMobile() {
   $('sidebar').addEventListener('click', (e) => {
     if (e.target.closest('.thumb') && !e.target.closest('button')) shell.toggleSidebar(false);
   });
-  // Text selection: Android's own Copy/Share toolbar is suppressed natively
-  // (EgPdfWebView) because it covered this popup, so the popup gets Copy.
   const selPopup = $('selection-popup');
   const copyBtn = el('button', 'sp-copy', 'Copy');
   selPopup.prepend(copyBtn);
@@ -268,8 +600,6 @@ export function initMobile() {
     selPopup.classList.add('hidden');
     shell.setStatus('Copied');
   });
-  // Dragging the selection handles changes the selection without any touch
-  // event reaching the page; re-place the popup once the handles settle.
   let selTimer = null;
   document.addEventListener('selectionchange', () => {
     clearTimeout(selTimer);
@@ -285,29 +615,56 @@ export function initMobile() {
   const home = el('section', '', `
     <div class="mh-head">
       <div class="mh-brand">egPDF</div>
+      <label class="mh-search mh-search-inline">${ICONS.search}<input id="mh-q" type="search" placeholder="Search PDFs and UDFs on this device" autocomplete="off" /></label>
       <button id="mh-browse" class="m-icon" aria-label="Browse files">${MICONS.folder}</button>
       <button id="mh-about" class="m-icon" aria-label="About">${MICONS.info}</button>
     </div>
-    <label class="mh-search">${ICONS.search}<input id="mh-q" type="search" placeholder="Search PDFs on this phone" autocomplete="off" /></label>
     <div id="mh-scroll">
       <div id="mh-open" class="hidden"><div class="mh-label">Open now</div><div id="mh-open-list"></div></div>
       <div id="mh-perm" class="mh-card hidden">
-        <div class="mh-card-title">See every PDF on your phone</div>
-        <p>Allow “All files access” and egPDF lists the PDFs from WhatsApp, mail and your downloads here, newest first. Files are only read on this phone — nothing is uploaded.</p>
+        <div class="mh-card-title">See every PDF on your device</div>
+        <p>Allow “All files access” and egPDF lists the PDFs from WhatsApp, mail and your downloads here, newest first. Files are only read on this device — nothing is uploaded.</p>
         <div class="mh-card-actions"><button id="mh-perm-allow">Allow access</button><button id="mh-perm-browse" class="mh-quiet">Pick a file instead</button></div>
       </div>
-      <div id="mh-recent-label" class="mh-label">Recent on this phone</div>
+      <div id="mh-recent-bar" class="mh-recent-bar">
+        <div id="mh-recent-label" class="mh-label">Recent on this device</div>
+        <button id="mh-layout-toggle" class="m-icon" aria-label="Switch list or grid view"></button>
+      </div>
       <div id="mh-list"></div>
       <div id="mh-empty" class="hidden"></div>
     </div>`);
   home.id = 'm-home-screen';
   document.body.appendChild(home);
 
+  const syncLayoutBtn = () => {
+    const btn = $('mh-layout-toggle');
+    const isGrid = homeLayoutPref !== 'list';
+    btn.innerHTML = isGrid ? ICONS.list : ICONS.grid;
+    btn.title = isGrid ? 'List view' : 'Bookshelf grid';
+  };
+  syncLayoutBtn();
+  $('mh-layout-toggle').addEventListener('click', () => {
+    homeLayoutPref = homeLayoutPref === 'list' ? 'grid' : 'list';
+    writePref('egpdf.homeLayout', homeLayoutPref);
+    syncLayoutBtn();
+    renderList();
+  });
+
   const homeVisible = () => !home.classList.contains('hidden');
   function showHome(on) {
     home.classList.toggle('hidden', !on);
     document.body.classList.toggle('m-at-home', on);
-    if (on) { closeSheet(); renderOpenDocs(); refreshList(); } else updateTop();
+    if (on) {
+      closeSheet();
+      setBookOptsOpen(false);
+      setMarkupOpen(false);
+      setHudHidden(false);
+      renderOpenDocs();
+      refreshList();
+    } else {
+      updateTop();
+      shell.refitAll();
+    }
   }
 
   const browse = () => $('btn-open').click();
@@ -324,7 +681,7 @@ export function initMobile() {
     try { res = await EgPdf.listPdfs({ limit: 600 }); } catch { res = { granted: false, files: [] }; }
     if (gen !== listGen) return;
     $('mh-perm').classList.toggle('hidden', !!res.granted);
-    $('mh-recent-label').classList.toggle('hidden', !res.granted);
+    $('mh-recent-bar').classList.toggle('hidden', !res.granted);
     files = res.files || [];
     renderList();
   }
@@ -332,15 +689,17 @@ export function initMobile() {
   function renderList() {
     const q = $('mh-q').value.trim().toLocaleLowerCase('tr');
     const list = $('mh-list');
+    const useGrid = foldable.isUnfolded() && homeLayoutPref !== 'list';
+    list.classList.toggle('mh-grid', useGrid);
     list.replaceChildren();
     thumbObserver.disconnect();
     const shown = q ? files.filter((f) => f.name.toLocaleLowerCase('tr').includes(q)) : files;
     const empty = $('mh-empty');
-    empty.classList.toggle('hidden', shown.length > 0 || $('mh-recent-label').classList.contains('hidden'));
-    empty.textContent = q ? 'No PDF matches that name.' : 'No PDFs on this phone yet.';
+    empty.classList.toggle('hidden', shown.length > 0 || $('mh-recent-bar').classList.contains('hidden'));
+    empty.textContent = q ? 'No PDF matches that name.' : 'No PDFs on this device yet.';
     const fresh = Date.now() - 60 * 60 * 1000;
     for (const f of shown.slice(0, 300)) {
-      const row = el('button', 'mh-row', `
+      const row = el('button', useGrid ? 'mh-card-item' : 'mh-row', `
         <div class="mh-thumb">${MICONS.pdf}</div>
         <div class="mh-meta"><div class="mh-name"></div><div class="mh-sub"></div></div>`);
       row.querySelector('.mh-name').textContent = f.name;
@@ -350,15 +709,12 @@ export function initMobile() {
       row._file = f;
       row.addEventListener('click', () => openFile(f, row));
       list.appendChild(row);
-      // UYAP documents get a label tile; Android can't thumbnail them
       if (/\.udf$/i.test(f.name)) row.querySelector('.mh-thumb').replaceChildren(el('span', 'mh-udf', 'UDF'));
       else thumbObserver.observe(row);
     }
   }
   $('mh-q').addEventListener('input', renderList);
-  $('mh-q').placeholder = 'Search PDFs and UDFs on this phone';
 
-  // First-page thumbnails, rendered natively and cached per file version.
   const thumbCache = new Map();
   let thumbBusy = 0;
   const thumbQueue = [];
@@ -371,11 +727,12 @@ export function initMobile() {
     pumpThumbs();
   }, { root: null, rootMargin: '300px 0px' });
   function pumpThumbs() {
+    const thumbW = foldable.isUnfolded() ? 260 : 120;
     while (thumbBusy < 2 && thumbQueue.length) {
       const row = thumbQueue.shift();
       if (!row.isConnected) continue;
       const f = row._file;
-      const key = `${f.path}|${f.modified}`;
+      const key = `${f.path}|${f.modified}|${thumbW}`;
       const put = (data) => {
         if (!data) return;
         const img = new Image();
@@ -384,7 +741,7 @@ export function initMobile() {
       };
       if (thumbCache.has(key)) { put(thumbCache.get(key)); continue; }
       thumbBusy++;
-      EgPdf.thumbnail({ path: f.path, width: 120 })
+      EgPdf.thumbnail({ path: f.path, width: thumbW })
         .then(({ data }) => { thumbCache.set(key, data || null); put(data); })
         .catch(() => thumbCache.set(key, null))
         .finally(() => { thumbBusy--; pumpThumbs(); });
@@ -406,9 +763,18 @@ export function initMobile() {
     $('mh-open').classList.toggle('hidden', !tabs.length);
     const box = $('mh-open-list');
     box.replaceChildren();
+    const unfolded = foldable.isUnfolded();
     for (const tab of tabs) {
-      const chip = el('div', 'mh-chip', `<span class="mh-chip-name"></span><button class="mh-chip-x" aria-label="Close">${MICONS.close}</button>`);
-      chip.querySelector('.mh-chip-name').textContent = (shell.isDirty(tab) ? '• ' : '') + tab.title;
+      const dirty = shell.isDirty(tab);
+      const chip = el('div', unfolded ? 'mh-open-card' : 'mh-chip', unfolded
+        ? `<div class="mh-open-info"><div class="mh-open-title"></div><div class="mh-open-sub"></div></div><button class="mh-chip-x" aria-label="Close">${MICONS.close}</button>`
+        : `<span class="mh-chip-name"></span><button class="mh-chip-x" aria-label="Close">${MICONS.close}</button>`);
+      if (unfolded) {
+        chip.querySelector('.mh-open-title').textContent = (dirty ? '• ' : '') + tab.title;
+        chip.querySelector('.mh-open-sub').textContent = `Page ${tab.view.currentPageNum} of ${tab.pdf.numPages}`;
+      } else {
+        chip.querySelector('.mh-chip-name').textContent = (dirty ? '• ' : '') + tab.title;
+      }
       chip.addEventListener('click', (e) => {
         if (e.target.closest('.mh-chip-x')) {
           shell.closeTab(tab);
@@ -422,62 +788,163 @@ export function initMobile() {
     }
   }
 
-  // A newly opened document (from the list, the picker, Open with… or Share)
-  // takes the screen; closing the last one goes back home.
+  // ---- foldable posture controller -----------------------------------------
+  const maybeAutoBook = (tab, state) => {
+    if (!tab || !state.isUnfolded || state.posture === 'tabletop') return;
+    if (!foldAutoBook || shell.isSplit() || tab.pdf.numPages < 2 || tab._manualScroll) return;
+    if (!tab.view.isBookMode()) {
+      tab.view.coverPage = coverPagePref;
+      if (tab === shell.getActive()) shell.setViewMode('book');
+      else tab.view.setViewMode('book');
+    }
+  };
+
+  const foldable = initFoldable({
+    nativePlugin: EgPdf,
+    onChange: (state, prev) => {
+      DocView.MAX_CACHED_PIXELS = state.isUnfolded ? 48e6 : 28e6;
+      const act = shell.getActive();
+      if (state.posture === 'tabletop') {
+        if (act?.view.isBookMode()) shell.setViewMode('scroll');
+      } else if (state.isUnfolded && (!prev?.isUnfolded || prev?.posture === 'tabletop')) {
+        maybeAutoBook(act, state);
+      } else if (!state.isUnfolded && prev?.isUnfolded) {
+        for (const t of shell.getTabs()) {
+          t._manualScroll = false;
+          if (t.view.isBookMode()) {
+            if (t === act) shell.setViewMode('scroll');
+            else t.view.setViewMode('scroll');
+          }
+        }
+        setMarkupOpen(false);
+        setBookOptsOpen(false);
+        setHudHidden(false);
+      }
+      if (homeVisible()) {
+        renderOpenDocs();
+        renderList();
+      }
+      updateTop();
+      shell.refitAll();
+    },
+  });
+  DocView.MAX_CACHED_PIXELS = foldable.isUnfolded() ? 48e6 : 28e6;
+
+  // A newly opened document takes the screen; closing the last one goes home.
   let knownTabs = shell.getTabs().length;
+  let lastActiveTab = shell.getActive();
   shell.onChange(() => {
-    const n = shell.getTabs().length;
+    const tabs = shell.getTabs();
+    const n = tabs.length;
+    const act = shell.getActive();
     if (n > knownTabs && homeVisible()) showHome(false);
+    if (act && act !== lastActiveTab) maybeAutoBook(act, foldable.getState());
     if (n === 0 && !homeVisible()) showHome(true);
     knownTabs = n;
+    lastActiveTab = act;
     if (homeVisible()) renderOpenDocs();
     updateTop();
   });
+  shell.onSpreadChange(() => {
+    if (!homeVisible()) updateTop();
+  });
 
-  // Coming back to the app (e.g. after saving a WhatsApp attachment) — the
-  // newest file should already be on top.
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && homeVisible()) refreshList();
   });
 
-  // ---- pinch zoom ------------------------------------------------------------
-  // The page is scaled with a CSS transform while the fingers move (cheap,
-  // smooth), then re-rendered once at the final zoom, keeping the spot under
-  // the fingers in place.
+  // ---- pinch zoom (scroll mode & book mode) --------------------------------
   let pinch = null;
   const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
   const mid = (t) => [(t[0].clientX + t[1].clientX) / 2, (t[0].clientY + t[1].clientY) / 2];
   const viewRoot = $('viewer-root');
+
+  // ---- book mode single-finger swipe + tap + double-tap --------------------
+  let swipe = null;
+  let tapTimer = null;
+  let lastTapTime = 0;
+  let lastTapPos = [0, 0];
+
+  const isInteractiveTarget = (target) =>
+    !!target.closest('a, button, input, textarea, select, .annotationLayer section, .edit-item, .note-card, #selection-popup');
+
   viewRoot.addEventListener('touchstart', (e) => {
-    if (e.touches.length !== 2 || toolActive()) return;
-    const scrollEl = e.target.closest('.doc-scroll');
-    const tab = scrollEl && shell.getTabs().find((t) => t.view.el === scrollEl);
-    if (!tab) return;
-    const [mx, my] = mid(e.touches);
-    const rect = scrollEl.getBoundingClientRect();
-    // anchor: the page under the fingers and the relative spot on it
-    let anchor = null;
-    for (const h of tab.view.holders) {
-      const r = h.getBoundingClientRect();
-      if (my >= r.top && my <= r.bottom + 18) {
-        anchor = { n: +h.dataset.page, rx: (mx - r.left) / r.width, ry: (my - r.top) / r.height };
-        break;
+    if (e.touches.length === 2 && !toolActive()) {
+      swipe = null;
+      const scrollEl = e.target.closest('.doc-scroll');
+      const tab = scrollEl && shell.getTabs().find((t) => t.view.el === scrollEl);
+      if (!tab) return;
+      const [mx, my] = mid(e.touches);
+      const rect = scrollEl.getBoundingClientRect();
+      let anchor = null;
+      for (const h of tab.view.holders) {
+        const r = h.getBoundingClientRect();
+        if (mx >= r.left - 24 && mx <= r.right + 24 && my >= r.top - 12 && my <= r.bottom + 18) {
+          anchor = { n: +h.dataset.page, rx: (mx - r.left) / r.width, ry: (my - r.top) / r.height };
+          break;
+        }
+      }
+      pinch = { tab, el: scrollEl, d0: dist(e.touches), m0: [mx, my], rect, anchor, k: 1, dx: 0, dy: 0 };
+      scrollEl.style.transformOrigin = `${mx - rect.left}px ${my - rect.top}px`;
+      scrollEl.style.willChange = 'transform';
+      return;
+    }
+
+    if (e.touches.length === 1 && !pinch && !toolActive()) {
+      const scrollEl = e.target.closest('.doc-scroll');
+      const tab = scrollEl && shell.getTabs().find((t) => t.view.el === scrollEl);
+      if (!tab || !tab.view.isBookMode()) return;
+      if (isInteractiveTarget(e.target)) return;
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed) return;
+      const t0 = e.touches[0];
+      swipe = {
+        tab,
+        el: scrollEl,
+        spreadEl: scrollEl.querySelector('.book-spread.active'),
+        x0: t0.clientX,
+        y0: t0.clientY,
+        t0: performance.now(),
+        dx: 0,
+        dy: 0,
+        mode: null, // 'swipe' | 'scroll' | null
+        canSwipe: tab.view.fitMode || !scrollEl.classList.contains('book-zoomed'),
+      };
+    }
+  }, { passive: true });
+
+  viewRoot.addEventListener('touchmove', (e) => {
+    if (pinch && e.touches.length === 2) {
+      e.preventDefault();
+      const s0 = pinch.tab.view.scale;
+      pinch.k = Math.min(6 / s0, Math.max(0.2 / s0, dist(e.touches) / pinch.d0));
+      const [mx, my] = mid(e.touches);
+      pinch.dx = mx - pinch.m0[0];
+      pinch.dy = my - pinch.m0[1];
+      pinch.el.style.transform = `translate(${pinch.dx}px, ${pinch.dy}px) scale(${pinch.k})`;
+      return;
+    }
+    if (swipe && e.touches.length === 1) {
+      const t = e.touches[0];
+      const dx = t.clientX - swipe.x0;
+      const dy = t.clientY - swipe.y0;
+      swipe.dx = dx;
+      swipe.dy = dy;
+      if (!swipe.mode && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) {
+        if (swipe.canSwipe && Math.abs(dx) > Math.abs(dy) * 1.15) swipe.mode = 'swipe';
+        else swipe.mode = 'scroll';
+      }
+      if (swipe.mode === 'swipe' && swipe.spreadEl) {
+        e.preventDefault();
+        const view = swipe.tab.view;
+        const atEdge = (dx > 0 && !view.canStep(-1)) || (dx < 0 && !view.canStep(1));
+        const tx = atEdge ? dx * 0.25 : dx;
+        swipe.spreadEl.style.transition = 'none';
+        swipe.spreadEl.style.transform = `translateX(${tx}px)`;
       }
     }
-    pinch = { tab, el: scrollEl, d0: dist(e.touches), m0: [mx, my], rect, anchor, k: 1, dx: 0, dy: 0 };
-    scrollEl.style.transformOrigin = `${mx - rect.left}px ${my - rect.top}px`;
-    scrollEl.style.willChange = 'transform';
-  }, { passive: true });
-  viewRoot.addEventListener('touchmove', (e) => {
-    if (!pinch || e.touches.length !== 2) return;
-    e.preventDefault();
-    const s0 = pinch.tab.view.scale;
-    pinch.k = Math.min(6 / s0, Math.max(0.2 / s0, dist(e.touches) / pinch.d0));
-    const [mx, my] = mid(e.touches);
-    pinch.dx = mx - pinch.m0[0];
-    pinch.dy = my - pinch.m0[1];
-    pinch.el.style.transform = `translate(${pinch.dx}px, ${pinch.dy}px) scale(${pinch.k})`;
   }, { passive: false });
+
   const endPinch = () => {
     if (!pinch) return;
     const { tab, el: scrollEl, k, anchor, m0, rect, dx, dy } = pinch;
@@ -485,30 +952,120 @@ export function initMobile() {
     scrollEl.style.transform = '';
     scrollEl.style.willChange = '';
     if (Math.abs(k - 1) < 0.02) return;
-    tab.view.setZoom(tab.view.scale * k);
+    const targetScale = tab.view.scale * k;
+    const fitScale = tab.view.computeFitScale();
+    if (tab.view.isBookMode() && targetScale <= fitScale * 1.04) {
+      tab.view.setZoom(fitScale, true);
+      return;
+    }
+    tab.view.setZoom(targetScale, false);
     if (anchor) {
       const h = tab.view.holders[anchor.n - 1];
-      scrollEl.scrollTop = h.offsetTop + anchor.ry * h.offsetHeight - (m0[1] + dy - rect.top);
-      scrollEl.scrollLeft = h.offsetLeft + anchor.rx * h.offsetWidth - (m0[0] + dx - rect.left);
+      const elRect = scrollEl.getBoundingClientRect();
+      const hRect = h.getBoundingClientRect();
+      const hLeftInScroll = hRect.left - elRect.left + scrollEl.scrollLeft;
+      const hTopInScroll = hRect.top - elRect.top + scrollEl.scrollTop;
+      scrollEl.scrollTop = hTopInScroll + anchor.ry * hRect.height - (m0[1] + dy - rect.top);
+      scrollEl.scrollLeft = hLeftInScroll + anchor.rx * hRect.width - (m0[0] + dx - rect.left);
     }
   };
-  viewRoot.addEventListener('touchend', (e) => { if (e.touches.length < 2) endPinch(); });
-  viewRoot.addEventListener('touchcancel', endPinch);
+
+  const endSwipe = () => {
+    if (!swipe) return;
+    const s = swipe;
+    swipe = null;
+    if (s.spreadEl) {
+      s.spreadEl.style.transition = '';
+      s.spreadEl.style.transform = '';
+    }
+    if (s.mode === 'swipe') {
+      const dt = Math.max(1, performance.now() - s.t0);
+      const vx = Math.abs(s.dx) / dt;
+      if (Math.abs(s.dx) > 60 || (Math.abs(s.dx) > 24 && vx > 0.35)) {
+        s.tab.view.stepPage(s.dx < 0 ? 1 : -1);
+      }
+      return;
+    }
+    if (!s.mode && Math.abs(s.dx) < 10 && Math.abs(s.dy) < 10) {
+      const now = performance.now();
+      const nearPrev = Math.hypot(s.x0 - lastTapPos[0], s.y0 - lastTapPos[1]) < 42;
+      if (now - lastTapTime < 280 && nearPrev) {
+        clearTimeout(tapTimer);
+        tapTimer = null;
+        lastTapTime = 0;
+        // Double-tap toggles Fit Spread <-> 1.85x zoom anchored at tap point
+        const view = s.tab.view;
+        const fitScale = view.computeFitScale();
+        if (!view.fitMode && view.scale > fitScale * 1.1) {
+          view.setZoom(fitScale, true);
+        } else {
+          let anchor = null;
+          for (const h of view.holders) {
+            const r = h.getBoundingClientRect();
+            if (s.x0 >= r.left && s.x0 <= r.right && s.y0 >= r.top && s.y0 <= r.bottom) {
+              anchor = { n: +h.dataset.page, rx: (s.x0 - r.left) / r.width, ry: (s.y0 - r.top) / r.height };
+              break;
+            }
+          }
+          const elRect = s.el.getBoundingClientRect();
+          view.setZoom(Math.min(6, fitScale * 1.85), false);
+          if (anchor) {
+            const h = view.holders[anchor.n - 1];
+            const hRect = h.getBoundingClientRect();
+            const hLeft = hRect.left - elRect.left + s.el.scrollLeft;
+            const hTop = hRect.top - elRect.top + s.el.scrollTop;
+            s.el.scrollLeft = hLeft + anchor.rx * hRect.width - (s.x0 - elRect.left);
+            s.el.scrollTop = hTop + anchor.ry * hRect.height - (s.y0 - elRect.top);
+          }
+        }
+        return;
+      }
+      lastTapTime = now;
+      lastTapPos = [s.x0, s.y0];
+      clearTimeout(tapTimer);
+      tapTimer = setTimeout(() => {
+        tapTimer = null;
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed) return;
+        const r = s.el.getBoundingClientRect();
+        const rx = (s.x0 - r.left) / Math.max(1, r.width);
+        if (s.canSwipe && rx < 0.14 && s.tab.view.canStep(-1)) {
+          s.tab.view.stepPage(-1);
+        } else if (s.canSwipe && rx > 0.86 && s.tab.view.canStep(1)) {
+          s.tab.view.stepPage(1);
+        } else {
+          setHudHidden(!hudHidden);
+        }
+      }, 250);
+    }
+  };
+
+  viewRoot.addEventListener('touchend', (e) => {
+    if (e.touches.length < 2) endPinch();
+    if (e.touches.length === 0) endSwipe();
+  });
+  viewRoot.addEventListener('touchcancel', () => {
+    endPinch();
+    endSwipe();
+  });
 
   // ---- Android back button --------------------------------------------------
   EgPdf.addListener('backButton', () => {
+    if (bookOptsOpen) return setBookOptsOpen(false);
     if (sheetOpen()) return closeSheet();
+    if (markupOpen) return setMarkupOpen(false);
     if (shell.isSidebarVisible()) return shell.toggleSidebar(false);
     if (shell.closeOverlays()) return;
+    if (hudHidden) return setHudHidden(false);
     if (!homeVisible() && shell.getTabs().length) return showHome(true);
     if ($('mh-q').value) { $('mh-q').value = ''; renderList(); return; }
-    // leave the app but keep open documents (and unsaved edits) as they are
     EgPdf.exitApp();
   });
 
   // ---- startup -----------------------------------------------------------------
   showHome(shell.getTabs().length === 0);
   updatePill();
+  updateTop();
 
   // Update check ~2.5 s after launch, unless turned off in About.
   setTimeout(async () => {

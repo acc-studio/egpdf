@@ -9,6 +9,7 @@
   --accent-soft: rgba(59, 111, 245, 0.12);
   --danger: #d43d3d;
   --shadow: 0 1px 3px rgba(0,0,0,0.10), 0 4px 16px rgba(0,0,0,0.06);
+  --book-bg: #e7e8ec;
   --radius: 7px;
 }
 @media (prefers-color-scheme: dark) {
@@ -22,6 +23,7 @@
     --accent: #6c93ff;
     --accent-soft: rgba(108, 147, 255, 0.16);
     --shadow: 0 1px 3px rgba(0,0,0,0.4), 0 4px 16px rgba(0,0,0,0.3);
+    --book-bg: #151518;
   }
 }
 
@@ -92,7 +94,7 @@ body { display: flex; flex-direction: column; }
 .icon-btn:hover { background: rgba(127,127,127,0.14); }
 .icon-btn:disabled { opacity: 0.35; cursor: default; background: transparent; }
 .icon-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
-.icon-btn.tool.active { background: var(--accent-soft); color: var(--accent); }
+.icon-btn.tool.active, .icon-btn.active { background: var(--accent-soft); color: var(--accent); }
 
 #page-input, #zoom-input {
   width: 38px; text-align: center;
@@ -263,6 +265,110 @@ body.split .pane.focused::after {
   box-shadow: var(--shadow);
 }
 .page-holder canvas { display: block; position: absolute; inset: 0; }
+
+/* ---------- Book Read View (2-page facing spread) ---------- */
+.doc-scroll.book-mode {
+  background: var(--book-bg);
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.doc-scroll.book-mode.book-zoomed {
+  overflow: auto;
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+.book-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 100%;
+  min-height: 100%;
+  padding: 12px;
+}
+.book-spread {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  will-change: transform, opacity;
+}
+.book-spread.active { display: flex; }
+.book-spread.turn-next { animation: egp-turn-next 180ms cubic-bezier(0.22, 0.61, 0.36, 1); }
+.book-spread.turn-prev { animation: egp-turn-prev 180ms cubic-bezier(0.22, 0.61, 0.36, 1); }
+@keyframes egp-turn-next {
+  from { transform: translateX(26px); opacity: 0.65; }
+  to { transform: translateX(0); opacity: 1; }
+}
+@keyframes egp-turn-prev {
+  from { transform: translateX(-26px); opacity: 0.65; }
+  to { transform: translateX(0); opacity: 1; }
+}
+.book-slot { display: flex; align-items: center; flex: none; }
+.book-left { justify-content: flex-end; }
+.book-right { justify-content: flex-start; }
+.book-spine {
+  flex: none;
+  width: var(--fold-hinge-w, 4px);
+  align-self: stretch;
+  position: relative;
+}
+.book-mode .page-holder {
+  margin: 0;
+  border-radius: 2px;
+}
+.book-left .page-holder {
+  box-shadow: -3px 4px 14px rgba(0,0,0,0.16), -1px 0 0 rgba(0,0,0,0.06);
+}
+.book-right .page-holder {
+  box-shadow: 3px 4px 14px rgba(0,0,0,0.16), 1px 0 0 rgba(0,0,0,0.06);
+}
+.book-left .page-holder::after,
+.book-right .page-holder::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+.book-left .page-holder::after {
+  background: linear-gradient(to left, rgba(0,0,0,0.13), rgba(0,0,0,0.035) 14px, transparent 28px);
+}
+.book-right .page-holder::after {
+  background: linear-gradient(to right, rgba(0,0,0,0.13), rgba(0,0,0,0.035) 14px, transparent 28px);
+}
+.book-blank-page {
+  background: rgba(127,127,127,0.06);
+  border: 1px dashed rgba(127,127,127,0.18);
+  border-radius: 2px;
+  pointer-events: none;
+}
+html.fold-book .book-spine { width: var(--fold-hinge-w, 24px); }
+html.fold-book .book-left .page-holder::after {
+  background: linear-gradient(to left, rgba(0,0,0,0.20), rgba(0,0,0,0.05) 18px, transparent 36px);
+}
+html.fold-book .book-right .page-holder::after {
+  background: linear-gradient(to right, rgba(0,0,0,0.20), rgba(0,0,0,0.05) 18px, transparent 36px);
+}
+
+/* Reading comfort tones (purely visual — never affects saves or prints) */
+html.read-tone-sepia .doc-scroll.book-mode { background: #dfd8cb; }
+@media (prefers-color-scheme: dark) {
+  html.read-tone-sepia .doc-scroll.book-mode { background: #1d1a16; }
+}
+html.read-tone-sepia .page-holder canvas {
+  filter: sepia(0.22) brightness(0.97) contrast(0.98);
+}
+html.read-tone-night .doc-scroll.book-mode { background: #0d0d10; }
+html.read-tone-night .page-holder { background: #1b1b1f; }
+html.read-tone-night .page-holder canvas {
+  filter: invert(0.88) hue-rotate(180deg) contrast(0.94);
+}
+html.read-tone-night .book-blank-page {
+  background: rgba(255,255,255,0.03);
+  border-color: rgba(255,255,255,0.10);
+}
 
 /* pdf.js layers */
 .page-holder .textLayer { z-index: 2; user-select: text; -webkit-user-select: text; }

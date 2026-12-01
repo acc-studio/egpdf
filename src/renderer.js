@@ -30,6 +30,7 @@ let focusedPane = 0;
 const paneEls = [$('pane-0'), $('pane-1')];
 const paneTabs = [null, null];
 let sidebarVisible = false;
+const spreadListeners = [];
 
 const TOOL_HINTS = {
   select: '',
@@ -44,10 +45,12 @@ const TOOL_HINTS = {
 
 // ---------------------------------------------------------------- views & panes
 
-function makeView(tab, rootEl) {
+function makeView(tab, rootEl, extraOpts = {}) {
   return new DocView({
     tab,
     root: rootEl,
+    viewMode: extraOpts.viewMode || 'scroll',
+    coverPage: !!extraOpts.coverPage,
     onCurrentPage: (n) => {
       if (tab === active) {
         $('page-input').value = n;
@@ -57,6 +60,11 @@ function makeView(tab, rootEl) {
     onPageRendered: (n, holder) => { if (tab === active) search.onPageRendered(n, holder); },
     onZoom: () => { if (tab === active) updateZoomLabel(); },
     onScroll: () => updatePageNav(),
+    onSpreadChange: () => {
+      if (tab === active) updateBookBtn();
+      updatePageNav();
+      for (const cb of spreadListeners) cb(tab);
+    },
   });
 }
 
@@ -127,6 +135,30 @@ function updatePageNav() {
   });
 }
 
+function updateBookBtn() {
+  const btn = $('btn-book');
+  if (!btn) return;
+  const on = !!active?.view.isBookMode();
+  btn.classList.toggle('active', on);
+  btn.title = on ? 'Scroll view — continuous pages (Ctrl+Shift+B)' : 'Book view — two pages side by side (Ctrl+Shift+B)';
+}
+
+function setViewMode(mode, opts = {}) {
+  if (!active) return;
+  const next = mode === 'book' ? 'book' : 'scroll';
+  if (next === 'book' && split) toggleSplit(false);
+  active.view.setViewMode(next, opts);
+  updateBookBtn();
+  updateZoomLabel();
+  updatePageNav();
+}
+
+function toggleBookMode(force = null) {
+  if (!active) return;
+  const next = force !== null ? (force ? 'book' : 'scroll') : (active.view.isBookMode() ? 'scroll' : 'book');
+  setViewMode(next);
+}
+
 function updateChrome() {
   if (active) {
     $('page-count').textContent = `/ ${active.pdf.numPages}`;
@@ -140,6 +172,7 @@ function updateChrome() {
     $('page-input').value = '1';
   }
   updateZoomLabel();
+  updateBookBtn();
   if (sidebarVisible && organizer.tab !== active) organizer.show(active);
 }
 
@@ -150,11 +183,13 @@ function toggleSplit(forceState = null) {
   $('btn-split')?.classList.toggle('active', split);
   if ($('btn-split')) $('btn-split').title = split ? 'Exit split view (Single pane)' : 'Split view — two documents side by side';
   if (split) {
+    if (paneTabs[0]?.view.isBookMode()) paneTabs[0].view.setViewMode('scroll', { fit: false });
     if (paneTabs[1] === paneTabs[0]) paneTabs[1] = null;
     if (!paneTabs[1]) {
       const candidate = tabs.find((t) => t !== paneTabs[0]);
       if (candidate) showInPane(candidate, 1);
     } else {
+      if (paneTabs[1].view.isBookMode()) paneTabs[1].view.setViewMode('scroll', { fit: false });
       paneTabs[1].view.attachTo(paneEls[1]);
       paneTabs[1].view.show();
     }
@@ -163,6 +198,7 @@ function toggleSplit(forceState = null) {
     paneTabs[1]?.view.hide();
     if (focusedPane === 1) focusPane(0);
   }
+  updateBookBtn();
   updatePaneUI();
   refitAll();
 }
@@ -309,6 +345,9 @@ async function reloadTab(tab, bytes, { filePath = tab.filePath, edits = tab.edit
   const scroll = tab.view.el.scrollTop;
   const scale = tab.view.scale;
   const fitMode = tab.view.fitMode;
+  const viewMode = tab.view.viewMode;
+  const coverPage = tab.view.coverPage;
+  const pageNum = tab.view.currentPageNum;
   const paneIdx = paneTabs.indexOf(tab);
   tab.view.destroy();
   tab.pdf = await loadPdf(bytes);
@@ -322,13 +361,14 @@ async function reloadTab(tab, bytes, { filePath = tab.filePath, edits = tab.edit
   tab.compareCache = {};
   if (resetHistory) tab.history = [];
   hookStorage(tab);
-  tab.view = makeView(tab, paneEls[paneIdx >= 0 ? paneIdx : focusedPane]);
+  tab.view = makeView(tab, paneEls[paneIdx >= 0 ? paneIdx : focusedPane], { viewMode, coverPage });
   tab.view.scale = scale;
   tab.view.fitMode = fitMode;
   await tab.view.init();
   if (isDisplayed(tab)) {
     tab.view.show();
-    tab.view.el.scrollTop = scroll;
+    if (viewMode === 'book') tab.view.scrollToPage(Math.min(pageNum, tab.pdf.numPages));
+    else tab.view.el.scrollTop = scroll;
   } else {
     tab.view.hide();
   }
@@ -762,7 +802,7 @@ async function startImageTool() {
 applyIcons({
   'btn-sidebar': 'sidebar', 'btn-rotate-doc': 'rotate', 'btn-ocr': 'ocr',
   'btn-open': 'open', 'btn-save': 'save', 'btn-saveas': 'saveas', 'btn-print': 'print',
-  'btn-zoom-out': 'zoomout', 'btn-zoom-in': 'zoomin', 'btn-fit': 'fit',
+  'btn-zoom-out': 'zoomout', 'btn-zoom-in': 'zoomin', 'btn-fit': 'fit', 'btn-book': 'book',
   'btn-split': 'split', 'btn-compare': 'compare', 'btn-combine': 'combine',
   'btn-split-pdf': 'splitPdf',
   'tool-select': 'select', 'tool-redact': 'redact', 'tool-whiteout': 'whiteout',
@@ -785,6 +825,7 @@ $('btn-fit').addEventListener('click', () => {
   active.view.setZoom(active.view.computeFitScale(), true);
   updateZoomLabel();
 });
+$('btn-book')?.addEventListener('click', () => toggleBookMode());
 $('btn-sidebar').addEventListener('click', toggleSidebar);
 $('btn-rotate-doc').addEventListener('click', () => structuralOp(active, (b) => rotateAllPages(b)));
 $('btn-ocr').addEventListener('click', () => runOcr());
@@ -990,6 +1031,7 @@ window.addEventListener('keydown', (e) => {
       $('page-input').focus();
       $('page-input').select();
     }
+    else if (k === 'b' && e.shiftKey) { e.preventDefault(); toggleBookMode(); }
     else if (k === 'b') { e.preventDefault(); toggleSidebar(); }
     else if (k === 'r' && e.shiftKey) { e.preventDefault(); if (active) structuralOp(active, (b) => rotateAllPages(b)); }
     else if (k === 'e' && e.shiftKey) { e.preventDefault(); if (active) splitPdf.open(); }
@@ -1045,13 +1087,21 @@ window.addEventListener('keydown', (e) => {
   } else if (e.key === 'PageDown' || e.key === ' ' || e.key === 'j' || e.key === 'n') {
     if (active) {
       e.preventDefault();
-      active.view.scrollToPage(Math.min(active.pdf.numPages, active.view.currentPageNum + 1));
+      if (active.view.isBookMode()) active.view.stepPage(1);
+      else active.view.scrollToPage(Math.min(active.pdf.numPages, active.view.currentPageNum + 1));
     }
   } else if (e.key === 'PageUp' || (e.key === ' ' && e.shiftKey) || e.key === 'k' || e.key === 'p') {
     if (active) {
       e.preventDefault();
-      active.view.scrollToPage(Math.max(1, active.view.currentPageNum - 1));
+      if (active.view.isBookMode()) active.view.stepPage(-1);
+      else active.view.scrollToPage(Math.max(1, active.view.currentPageNum - 1));
     }
+  } else if (e.key === 'ArrowRight' && active?.view.isBookMode() && !editState.selected) {
+    e.preventDefault();
+    active.view.stepPage(1);
+  } else if (e.key === 'ArrowLeft' && active?.view.isBookMode() && !editState.selected) {
+    e.preventDefault();
+    active.view.stepPage(-1);
   } else if (e.key === 'Home') {
     if (active) { e.preventDefault(); active.view.scrollToPage(1); }
   } else if (e.key === 'End') {
@@ -1130,6 +1180,13 @@ window.egpdfShell = {
   toggleSearch,
   isSplit: () => split,
   toggleSplit,
+  getViewMode: () => active?.view.viewMode || 'scroll',
+  setViewMode,
+  toggleBookMode,
+  getCoverPage: () => !!active?.view.coverPage,
+  setCoverPage: (on) => { active?.view.setCoverPage(on); },
+  refitAll,
+  onSpreadChange: (cb) => spreadListeners.push(cb),
   isSidebarVisible: () => sidebarVisible,
   toggleSidebar,
   closeOverlays: () => {
@@ -1156,6 +1213,9 @@ import('./autotest.js').then((m) =>
     openPaths,
     search,
     toggleSplit,
+    toggleBookMode,
+    setViewMode,
+    setCoverPage: (on) => active?.view.setCoverPage(on),
     runCompare,
     toggleSidebar,
     getPanes: () => paneTabs,

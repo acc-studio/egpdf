@@ -75,6 +75,13 @@ export class DocView {
     this.onPageRendered = opts.onPageRendered || (() => {});
     this.onZoom = opts.onZoom || (() => {});
     this.onScroll = opts.onScroll || (() => {});
+    this.onSpreadChange = opts.onSpreadChange || (() => {});
+    this.viewMode = opts.viewMode === 'book' ? 'book' : 'scroll';
+    this.coverPage = !!opts.coverPage;
+    this.spreads = [];
+    this.currentSpreadIndex = 0;
+    this._bookStage = null;
+    this._spreadEls = [];
     const pref = DocView.PERSIST_ZOOM ? savedZoomPref() : null;
     if (pref && !pref.fit) {
       this.scale = pref.scale;
@@ -112,6 +119,7 @@ export class DocView {
   buildObserver() {
     this.observer?.disconnect();
     dbg('buildObserver holders=' + this.holders.length);
+    if (this.isBookMode()) return;
     this.observer = new IntersectionObserver((entries) => {
       for (const en of entries) {
         const n = +en.target.dataset.page;
@@ -124,6 +132,53 @@ export class DocView {
       }
     }, { root: this.el, rootMargin: '900px 0px' });
     for (const h of this.holders) this.observer.observe(h);
+  }
+
+  isBookMode() {
+    return this.viewMode === 'book';
+  }
+
+  getSpineGap() {
+    if (this.baseSizes.length <= 1) return 0;
+    const raw = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--fold-hinge-w'));
+    return Number.isFinite(raw) && raw >= 0 ? raw : 4;
+  }
+
+  computeSpreads() {
+    const N = this.holders.length;
+    if (N === 0) return [];
+    if (N === 1) return [[1, null]];
+    const out = [];
+    let p = 1;
+    if (this.coverPage) {
+      out.push([null, 1]);
+      p = 2;
+    }
+    while (p <= N) {
+      const right = p + 1 <= N ? p + 1 : null;
+      out.push([p, right]);
+      p += 2;
+    }
+    return out;
+  }
+
+  getSpreadForPage(n) {
+    if (!this.spreads.length) return 0;
+    const clamped = Math.min(this.holders.length, Math.max(1, n));
+    for (let i = 0; i < this.spreads.length; i++) {
+      const [l, r] = this.spreads[i];
+      if (l === clamped || r === clamped) return i;
+    }
+    return 0;
+  }
+
+  getCurrentSpread() {
+    const total = this.spreads.length;
+    const index = Math.min(Math.max(0, this.currentSpreadIndex), Math.max(0, total - 1));
+    const pages = this.spreads[index] || [null, null];
+    const [l, r] = pages;
+    const label = l && r ? `${l}–${r}` : String(l || r || 1);
+    return { index, total, pages, label };
   }
 
   // Rendered pages are cached until their canvases exceed this pixel budget
@@ -152,7 +207,12 @@ export class DocView {
       if (!canvas) continue;
       const px = canvas.width * canvas.height;
       total += px;
-      if (h._away) away.push({ h, px, dist: Math.abs(h.offsetTop + h.offsetHeight / 2 - mid) });
+      if (h._away) {
+        const dist = this.isBookMode()
+          ? Math.abs(this.getSpreadForPage(+h.dataset.page) - this.currentSpreadIndex)
+          : Math.abs(h.offsetTop + h.offsetHeight / 2 - mid);
+        away.push({ h, px, dist });
+      }
     }
     away.sort((a, b) => b.dist - a.dist);
     for (const { h, px } of away) {
@@ -167,8 +227,178 @@ export class DocView {
   attachTo(rootEl) {
     if (this.el.parentElement === rootEl) return;
     rootEl.appendChild(this.el);
-    this.buildObserver();
+    if (!this.isBookMode()) this.buildObserver();
     setTimeout(() => this.renderVisible(), 0);
+  }
+
+  _makeBlankPage(refPageNum) {
+    const blank = document.createElement('div');
+    blank.className = 'book-blank-page';
+    blank.dataset.refPage = refPageNum;
+    return blank;
+  }
+
+  _buildBookDom() {
+    this.observer?.disconnect();
+    this.el.classList.add('book-mode');
+    this.el.classList.remove('book-zoomed');
+    const stage = document.createElement('div');
+    stage.className = 'book-stage';
+    this._bookStage = stage;
+    this.spreads = this.computeSpreads();
+    this._spreadEls = [];
+
+    for (let idx = 0; idx < this.spreads.length; idx++) {
+      const [l, r] = this.spreads[idx];
+      const spreadEl = document.createElement('div');
+      spreadEl.className = 'book-spread';
+      spreadEl.dataset.spread = idx;
+      if (this.holders.length === 1) {
+        spreadEl.classList.add('single-page');
+        const slot = document.createElement('div');
+        slot.className = 'book-slot book-single';
+        slot.appendChild(this.holders[0]);
+        spreadEl.appendChild(slot);
+      } else {
+        const leftSlot = document.createElement('div');
+        leftSlot.className = 'book-slot book-left';
+        leftSlot.appendChild(l ? this.holders[l - 1] : this._makeBlankPage(r));
+
+        const spine = document.createElement('div');
+        spine.className = 'book-spine';
+
+        const rightSlot = document.createElement('div');
+        rightSlot.className = 'book-slot book-right';
+        rightSlot.appendChild(r ? this.holders[r - 1] : this._makeBlankPage(l));
+
+        spreadEl.append(leftSlot, spine, rightSlot);
+      }
+      stage.appendChild(spreadEl);
+      this._spreadEls.push(spreadEl);
+    }
+    this.el.replaceChildren(stage);
+    this.sizeBlankPages();
+  }
+
+  _buildScrollDom() {
+    this.el.classList.remove('book-mode', 'book-zoomed');
+    this._bookStage = null;
+    this._spreadEls = [];
+    this.spreads = [];
+    for (const h of this.holders) h._away = false;
+    this.el.replaceChildren(...this.holders);
+    this.buildObserver();
+  }
+
+  sizeBlankPages() {
+    if (!this._bookStage) return;
+    for (const blank of this._bookStage.querySelectorAll('.book-blank-page')) {
+      const ref = +blank.dataset.refPage;
+      const s = this.baseSizes[ref - 1];
+      if (!s) continue;
+      blank.style.width = Math.floor(s.w * this.scale) + 'px';
+      blank.style.height = Math.floor(s.h * this.scale) + 'px';
+    }
+  }
+
+  setViewMode(mode, { preservePage = true, fit = true } = {}) {
+    const nextMode = mode === 'book' ? 'book' : 'scroll';
+    if (nextMode === this.viewMode && (nextMode === 'scroll' || this._bookStage)) {
+      if (fit) this.refit();
+      return;
+    }
+    const page = preservePage ? this.currentPageNum : 1;
+    this.viewMode = nextMode;
+    if (nextMode === 'book') {
+      this._buildBookDom();
+      const targetIdx = this.getSpreadForPage(page);
+      this._activateSpread(targetIdx, 0);
+      if (fit) {
+        const nextScale = this.computeFitScale();
+        this.setZoom(nextScale, true, true);
+      } else {
+        this.sizeBlankPages();
+      }
+      this.currentPageNum = page;
+      this.el.scrollTop = 0;
+      this.el.scrollLeft = 0;
+      this.onCurrentPage(this.currentPageNum);
+      this.onSpreadChange(this.getCurrentSpread());
+      this.onScroll();
+      setTimeout(() => this.renderVisible(), 0);
+    } else {
+      this._buildScrollDom();
+      if (fit) this.setZoom(this.computeFitScale(), true, true);
+      this.scrollToPage(page);
+      this.onCurrentPage(this.currentPageNum);
+      this.onSpreadChange(this.getCurrentSpread());
+      this.onScroll();
+      setTimeout(() => this.renderVisible(), 0);
+    }
+  }
+
+  setCoverPage(on) {
+    const next = !!on;
+    if (next === this.coverPage) return;
+    this.coverPage = next;
+    if (!this.isBookMode() || !this.holders.length) return;
+    const page = this.currentPageNum;
+    this._buildBookDom();
+    const targetIdx = this.getSpreadForPage(page);
+    this._activateSpread(targetIdx, 0);
+    if (this.fitMode) this.setZoom(this.computeFitScale(), true, true);
+    else this.sizeBlankPages();
+    this.currentPageNum = page;
+    this.onCurrentPage(this.currentPageNum);
+    this.onSpreadChange(this.getCurrentSpread());
+    this.onScroll();
+    setTimeout(() => this.renderVisible(), 0);
+  }
+
+  _activateSpread(index, animDir = 0) {
+    if (!this._spreadEls.length) return;
+    const clamped = Math.min(this._spreadEls.length - 1, Math.max(0, index));
+    this.currentSpreadIndex = clamped;
+    this._spreadEls.forEach((el, i) => {
+      el.classList.remove('turn-next', 'turn-prev');
+      el.classList.toggle('active', i === clamped);
+    });
+    const activeEl = this._spreadEls[clamped];
+    if (activeEl && animDir !== 0) {
+      const cls = animDir > 0 ? 'turn-next' : 'turn-prev';
+      void activeEl.offsetWidth;
+      activeEl.classList.add(cls);
+      const cleanup = () => activeEl.classList.remove(cls);
+      activeEl.addEventListener('animationend', cleanup, { once: true });
+      setTimeout(cleanup, 240);
+    }
+  }
+
+  goToSpread(index, animDir = 0, explicitPage = null) {
+    if (!this.isBookMode() || !this.spreads.length) return;
+    const clamped = Math.min(this.spreads.length - 1, Math.max(0, index));
+    this._activateSpread(clamped, animDir);
+    this.el.scrollTop = 0;
+    this.el.scrollLeft = 0;
+
+    if (this.fitMode) {
+      const targetFit = this.computeFitScale();
+      if (Math.abs(targetFit - this.scale) > 0.005) {
+        this.setZoom(targetFit, true);
+      }
+    }
+
+    const [l, r] = this.spreads[clamped];
+    const nextPage = explicitPage && (explicitPage === l || explicitPage === r)
+      ? explicitPage
+      : (l || r || 1);
+    if (nextPage !== this.currentPageNum) {
+      this.currentPageNum = nextPage;
+      this.onCurrentPage(nextPage);
+    }
+    this.renderVisible();
+    this.onSpreadChange(this.getCurrentSpread());
+    this.onScroll();
   }
 
   async init() {
@@ -179,14 +409,31 @@ export class DocView {
       const vp = page.getViewport({ scale: 1 });
       this.baseSizes.push({ w: vp.width, h: vp.height });
     }
-    if (this.fitMode) this.scale = this.computeFitScale();
     for (let n = 1; n <= N; n++) {
       const holder = document.createElement('div');
       holder.className = 'page-holder';
       holder.dataset.page = n;
+      this.holders.push(holder);
+    }
+    if (this.isBookMode()) {
+      this._buildBookDom();
+      this._activateSpread(0, 0);
+      if (this.fitMode) this.scale = this.computeFitScale();
+      for (let n = 1; n <= N; n++) this.sizeHolder(this.holders[n - 1], n);
+      this.sizeBlankPages();
+      this.el.classList.toggle('book-zoomed', !this.fitMode && this.scale > this.computeFitScale() * 1.03);
+      this.el.scrollTop = 0;
+      this.el.scrollLeft = 0;
+      setTimeout(() => this.renderVisible(), 0);
+      this.onSpreadChange(this.getCurrentSpread());
+      this.onScroll();
+      return;
+    }
+    if (this.fitMode) this.scale = this.computeFitScale();
+    for (let n = 1; n <= N; n++) {
+      const holder = this.holders[n - 1];
       this.sizeHolder(holder, n);
       this.el.appendChild(holder);
-      this.holders.push(holder);
       this.observer.observe(holder);
     }
     this.el.scrollTop = 0;
@@ -195,8 +442,34 @@ export class DocView {
   }
 
   computeFitScale() {
-    const maxW = Math.max(...this.baseSizes.map(s => s.w), 1);
-    return Math.max(0.2, (this.el.clientWidth - DocView.FIT_MARGIN) / maxW);
+    if (!this.isBookMode()) {
+      const maxW = Math.max(...this.baseSizes.map(s => s.w), 1);
+      return Math.max(0.2, (this.el.clientWidth - DocView.FIT_MARGIN) / maxW);
+    }
+    const cw = this.el.clientWidth;
+    const ch = this.el.clientHeight;
+    if (cw <= 0 || ch <= 0) return 1;
+    const padX = cw >= 580 ? 28 : 12;
+    const padY = cw >= 580 ? 24 : 16;
+    if (this.baseSizes.length <= 1) {
+      const s = this.baseSizes[0] || { w: 600, h: 800 };
+      return Math.min(6, Math.max(0.2, Math.min((cw - padX * 2) / s.w, (ch - padY * 2) / s.h)));
+    }
+    const spread = this.spreads[this.currentSpreadIndex] || [1, this.baseSizes.length >= 2 ? 2 : null];
+    const [l, r] = spread;
+    const sL = l ? this.baseSizes[l - 1] : this.baseSizes[r - 1];
+    const sR = r ? this.baseSizes[r - 1] : this.baseSizes[l - 1];
+    const maxW = Math.max(sL.w, sR.w, 1);
+    const maxH = Math.max(sL.h, sR.h, 1);
+
+    const rootStyle = getComputedStyle(document.documentElement);
+    const leftW = parseFloat(rootStyle.getPropertyValue('--fold-left-w'));
+    const rightW = parseFloat(rootStyle.getPropertyValue('--fold-right-w'));
+    const spine = this.getSpineGap();
+    const halfW = (Number.isFinite(leftW) && Number.isFinite(rightW) && leftW > 0 && rightW > 0)
+      ? Math.min(leftW, rightW) - padX
+      : (cw - padX * 2 - spine) / 2;
+    return Math.min(6, Math.max(0.2, Math.min(halfW / maxW, (ch - padY * 2) / maxH)));
   }
 
   sizeHolder(holder, n) {
@@ -205,20 +478,34 @@ export class DocView {
     holder.style.height = Math.floor(s.h * this.scale) + 'px';
   }
 
-  setZoom(scale, fitMode = false) {
+  setZoom(scale, fitMode = false, force = false) {
     scale = Math.min(6, Math.max(0.2, scale));
     dbg(`setZoom ${this.scale}->${scale} fit=${fitMode}`);
-    if (Math.abs(scale - this.scale) < 0.001 && fitMode === this.fitMode) return;
+    if (!force && Math.abs(scale - this.scale) < 0.001 && fitMode === this.fitMode) return;
     this.fitMode = fitMode;
     saveZoomPref(fitMode, scale);
-    const ratio = this.el.scrollHeight > 0 ? this.el.scrollTop / this.el.scrollHeight : 0;
+    const ratioY = this.el.scrollHeight > 0 ? this.el.scrollTop / this.el.scrollHeight : 0;
+    const ratioX = this.el.scrollWidth > 0 ? this.el.scrollLeft / this.el.scrollWidth : 0;
     this.scale = scale;
     this.epoch++;
     for (let n = 1; n <= this.holders.length; n++) {
       this.markStale(n);
       this.sizeHolder(this.holders[n - 1], n);
     }
-    this.el.scrollTop = ratio * this.el.scrollHeight;
+    this.sizeBlankPages();
+    if (this.isBookMode()) {
+      const zoomed = !fitMode && scale > this.computeFitScale() * 1.03;
+      this.el.classList.toggle('book-zoomed', zoomed);
+      if (fitMode || !zoomed) {
+        this.el.scrollTop = 0;
+        this.el.scrollLeft = 0;
+      } else {
+        this.el.scrollTop = ratioY * this.el.scrollHeight;
+        this.el.scrollLeft = ratioX * this.el.scrollWidth;
+      }
+    } else {
+      this.el.scrollTop = ratioY * this.el.scrollHeight;
+    }
     // IntersectionObserver re-fires for visible holders after resize, but not
     // when the window is occluded — render the visible range directly.
     setTimeout(() => this.renderVisible(), 0);
@@ -230,6 +517,32 @@ export class DocView {
   }
 
   renderVisible() {
+    if (this.isBookMode()) {
+      const activeIdx = this.currentSpreadIndex;
+      for (let i = 0; i < this.spreads.length; i++) {
+        const away = Math.abs(i - activeIdx) > 1;
+        for (const p of this.spreads[i]) {
+          if (p) this.holders[p - 1]._away = away;
+        }
+      }
+      const cur = this.spreads[activeIdx] || [];
+      for (const p of cur) {
+        if (p) this.renderPage(p);
+      }
+      const prefetch = [];
+      if (activeIdx + 1 < this.spreads.length) prefetch.push(...this.spreads[activeIdx + 1]);
+      if (activeIdx - 1 >= 0) prefetch.push(...this.spreads[activeIdx - 1]);
+      if (prefetch.length) {
+        queueMicrotask(() => {
+          if (!this.isBookMode() || this.currentSpreadIndex !== activeIdx) return;
+          for (const p of prefetch) {
+            if (p) this.renderPage(p);
+          }
+        });
+      }
+      this.scheduleEvict();
+      return;
+    }
     const top = this.el.scrollTop;
     const bottom = top + this.el.clientHeight;
     // Queue truly visible pages before the ±900px prefetch margin, so during
@@ -246,6 +559,7 @@ export class DocView {
   }
 
   trackCurrentPage() {
+    if (this.isBookMode()) return;
     const mid = this.el.scrollTop + this.el.clientHeight * 0.4;
     let cur = 1;
     for (let n = 1; n <= this.holders.length; n++) {
@@ -260,12 +574,23 @@ export class DocView {
 
   scrollToPage(n, cssOffsetY = 0) {
     n = Math.min(this.holders.length, Math.max(1, n));
+    if (this.isBookMode()) {
+      const idx = this.getSpreadForPage(n);
+      this.goToSpread(idx, 0, n);
+      return;
+    }
     this.el.scrollTop = this.holders[n - 1].offsetTop - 16 + cssOffsetY;
   }
 
   // Step one page down (+1) or up (-1). Stepping up from the middle of a page
   // first snaps back to that page's top, then moves on to the previous page.
   stepPage(dir) {
+    if (this.isBookMode()) {
+      if (!this.canStep(dir)) return;
+      const d = dir > 0 ? 1 : -1;
+      this.goToSpread(this.currentSpreadIndex + d, d);
+      return;
+    }
     const cur = this.currentPageNum;
     if (dir < 0) {
       const curTop = this.holders[cur - 1].offsetTop - 16;
@@ -276,6 +601,9 @@ export class DocView {
 
   canStep(dir) {
     if (!this.holders.length) return false;
+    if (this.isBookMode()) {
+      return dir > 0 ? this.currentSpreadIndex < this.spreads.length - 1 : this.currentSpreadIndex > 0;
+    }
     if (dir > 0) return this.currentPageNum < this.holders.length;
     return this.currentPageNum > 1 || this.el.scrollTop - (this.holders[0].offsetTop - 16) > 8;
   }
@@ -436,7 +764,7 @@ export class DocView {
 
   destroy() {
     if (this._evictTimer) { clearTimeout(this._evictTimer); this._evictTimer = null; }
-    this.observer.disconnect();
+    this.observer?.disconnect();
     for (let n = 1; n <= this.holders.length; n++) this.destroyPage(n);
     this.el.remove();
     try { this.pdf.destroy(); } catch {}

@@ -7,9 +7,11 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.pdf.PdfRenderer;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -27,12 +29,19 @@ import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.util.Base64;
+import android.view.View;
 
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResult;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.core.content.IntentCompat;
+import androidx.core.util.Consumer;
+import androidx.window.java.layout.WindowInfoTrackerCallbackAdapter;
+import androidx.window.layout.DisplayFeature;
+import androidx.window.layout.FoldingFeature;
+import androidx.window.layout.WindowInfoTracker;
+import androidx.window.layout.WindowLayoutInfo;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -88,6 +97,11 @@ public class EgPdfPlugin extends Plugin {
     private final ExecutorService io = Executors.newFixedThreadPool(3);
     private final Handler main = new Handler(Looper.getMainLooper());
     private final List<JSObject> pendingFiles = new ArrayList<>();
+    private WindowInfoTrackerCallbackAdapter windowTracker;
+    private final Consumer<WindowLayoutInfo> layoutConsumer = this::onWindowLayoutInfo;
+    private WindowLayoutInfo lastLayoutInfo;
+    private String lastFoldJson = "";
+    private View.OnLayoutChangeListener webViewLayoutListener;
 
     @Override
     public void load() {
@@ -115,6 +129,154 @@ public class EgPdfPlugin extends Plugin {
         JSObject ev = new JSObject();
         ev.put("files", toArray(files));
         notifyListeners("openFiles", ev, true);
+    }
+
+    @Override
+    protected void handleOnStart() {
+        super.handleOnStart();
+        try {
+            if (windowTracker == null) {
+                windowTracker = new WindowInfoTrackerCallbackAdapter(WindowInfoTracker.getOrCreate(getActivity()));
+            }
+            windowTracker.addWindowLayoutInfoListener(
+                getActivity(),
+                ContextCompat.getMainExecutor(getActivity()),
+                layoutConsumer
+            );
+        } catch (Throwable ignored) {}
+        View wv = bridge != null ? bridge.getWebView() : null;
+        if (wv != null && webViewLayoutListener == null) {
+            webViewLayoutListener = (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+                if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
+                    main.post(() -> emitFoldState(false));
+                }
+            };
+            wv.addOnLayoutChangeListener(webViewLayoutListener);
+        }
+        main.post(() -> emitFoldState(true));
+    }
+
+    @Override
+    protected void handleOnStop() {
+        super.handleOnStop();
+        try {
+            if (windowTracker != null) windowTracker.removeWindowLayoutInfoListener(layoutConsumer);
+        } catch (Throwable ignored) {}
+        View wv = bridge != null ? bridge.getWebView() : null;
+        if (wv != null && webViewLayoutListener != null) {
+            wv.removeOnLayoutChangeListener(webViewLayoutListener);
+            webViewLayoutListener = null;
+        }
+    }
+
+    @Override
+    protected void handleOnConfigurationChanged(Configuration newConfig) {
+        super.handleOnConfigurationChanged(newConfig);
+        main.post(() -> emitFoldState(false));
+    }
+
+    private void onWindowLayoutInfo(WindowLayoutInfo info) {
+        lastLayoutInfo = info;
+        emitFoldState(false);
+    }
+
+    private JSObject buildFoldState() {
+        JSObject res = new JSObject();
+        Activity act = getActivity();
+        if (act == null) return res;
+        Configuration cfg = act.getResources().getConfiguration();
+        float density = act.getResources().getDisplayMetrics().density;
+        if (density <= 0f) density = 1f;
+        View wv = bridge != null ? bridge.getWebView() : null;
+
+        FoldingFeature fold = null;
+        if (lastLayoutInfo != null) {
+            for (DisplayFeature df : lastLayoutInfo.getDisplayFeatures()) {
+                if (df instanceof FoldingFeature) {
+                    fold = (FoldingFeature) df;
+                    break;
+                }
+            }
+        }
+
+        boolean hasFoldFeature = fold != null;
+        String foldOrientation = "none";
+        String foldState = "none";
+        boolean isSeparating = false;
+        if (fold != null) {
+            FoldingFeature.Orientation ori = fold.getOrientation();
+            if (ori == FoldingFeature.Orientation.VERTICAL) foldOrientation = "vertical";
+            else if (ori == FoldingFeature.Orientation.HORIZONTAL) foldOrientation = "horizontal";
+
+            FoldingFeature.State st = fold.getState();
+            if (st == FoldingFeature.State.HALF_OPENED) foldState = "half_opened";
+            else if (st == FoldingFeature.State.FLAT) foldState = "flat";
+
+            isSeparating = fold.isSeparating();
+        }
+
+        int screenWidthDp = cfg.screenWidthDp;
+        int screenHeightDp = cfg.screenHeightDp;
+        int smallestScreenWidthDp = cfg.smallestScreenWidthDp;
+        boolean isUnfolded = screenWidthDp >= 580 || (hasFoldFeature && ("vertical".equals(foldOrientation) || screenWidthDp >= 520));
+
+        String posture;
+        if ("half_opened".equals(foldState) && "vertical".equals(foldOrientation)) posture = "book";
+        else if ("half_opened".equals(foldState) && "horizontal".equals(foldOrientation)) posture = "tabletop";
+        else if (isUnfolded) posture = "unfolded";
+        else posture = "folded";
+
+        res.put("hasFoldFeature", hasFoldFeature);
+        res.put("foldOrientation", foldOrientation);
+        res.put("foldState", foldState);
+        res.put("isSeparating", isSeparating);
+        res.put("screenWidthDp", screenWidthDp);
+        res.put("screenHeightDp", screenHeightDp);
+        res.put("smallestScreenWidthDp", smallestScreenWidthDp);
+        res.put("isUnfolded", isUnfolded);
+        res.put("posture", posture);
+
+        if (fold != null && wv != null && wv.getWidth() > 0 && wv.getHeight() > 0) {
+            Rect b = fold.getBounds();
+            int[] loc = new int[2];
+            wv.getLocationInWindow(loc);
+            int wvLeft = loc[0];
+            int wvTop = loc[1];
+            int wvRight = wvLeft + wv.getWidth();
+            int wvBottom = wvTop + wv.getHeight();
+            if (b.right >= wvLeft && b.left <= wvRight && b.bottom >= wvTop && b.top <= wvBottom) {
+                JSObject hr = new JSObject();
+                hr.put("left", (b.left - wvLeft) / density);
+                hr.put("top", (b.top - wvTop) / density);
+                hr.put("width", b.width() / density);
+                hr.put("height", b.height() / density);
+                hr.put("leftRatio", (double) (b.left - wvLeft) / wv.getWidth());
+                hr.put("topRatio", (double) (b.top - wvTop) / wv.getHeight());
+                hr.put("widthRatio", (double) b.width() / wv.getWidth());
+                hr.put("heightRatio", (double) b.height() / wv.getHeight());
+                res.put("hingeRect", hr);
+            }
+        }
+        return res;
+    }
+
+    private void emitFoldState(boolean force) {
+        JSObject s = buildFoldState();
+        String json = s.toString();
+        if (force || !json.equals(lastFoldJson)) {
+            lastFoldJson = json;
+            notifyListeners("foldState", s, true);
+        }
+    }
+
+    @PluginMethod
+    public void getFoldState(PluginCall call) {
+        Activity act = getActivity();
+        if (act == null) {
+            call.resolve(new JSObject());
+            return;
+        }
+        act.runOnUiThread(() -> call.resolve(buildFoldState()));
     }
 
     // ------------------------------------------------------------------ intents

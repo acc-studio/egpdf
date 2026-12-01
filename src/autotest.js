@@ -567,6 +567,44 @@ export async function maybeRunAutotest(ctx) {
     };
     await window.native.testCapture(out('t14-udf.png'));
 
+    // 15) Book Read View: two pages side-by-side, spread stepping, cover page, clean restore
+    await ctx.openPaths([out('sample.pdf')]);
+    await sleep(300);
+    const bookTab = ctx.getActive();
+    await waitFor(() => bookTab?.view?.holders[0]?._rendered, 'book pre p1');
+    ctx.setViewMode('book');
+    await waitFor(() => bookTab.view.holders[0]?._rendered && bookTab.view.holders[1]?._rendered, 'book spread 0');
+    await sleep(250);
+    const r1 = bookTab.view.holders[0].getBoundingClientRect();
+    const r2 = bookTab.view.holders[1].getBoundingClientRect();
+    const sideBySide = r1.width > 0 && r2.width > 0 && r1.right <= r2.left + 1;
+    await window.native.testCapture(out('t15-book-view.png'));
+
+    bookTab.view.stepPage(1);
+    await waitFor(() => bookTab.view.holders[2]?._rendered, 'book spread 1 p3');
+    const stepPageNum = bookTab.view.currentPageNum;
+    const stepSpreadIdx = bookTab.view.currentSpreadIndex;
+
+    ctx.setCoverPage(true);
+    const coverSpread0 = bookTab.view.spreads[0];
+    bookTab.view.scrollToPage(2);
+    await waitFor(() => bookTab.view.holders[1]?._rendered && bookTab.view.holders[2]?._rendered, 'book cover spread 1');
+    const rCover2 = bookTab.view.holders[1].getBoundingClientRect();
+    const rCover3 = bookTab.view.holders[2].getBoundingClientRect();
+    const coverSideBySide = rCover2.width > 0 && rCover3.width > 0 && rCover2.right <= rCover3.left + 1;
+
+    ctx.setViewMode('scroll');
+    await waitFor(() => bookTab.view.holders[1]?._rendered, 'book back to scroll p2');
+    results.book = {
+      sideBySide,
+      stepPageNum,
+      stepSpreadIdx,
+      coverFirstNull: coverSpread0?.[0] === null && coverSpread0?.[1] === 1,
+      coverSideBySide,
+      restoredMode: bookTab.view.viewMode,
+      restoredPage: bookTab.view.currentPageNum,
+    };
+
     results.ok = true;
   } catch (e) {
     results.ok = false;

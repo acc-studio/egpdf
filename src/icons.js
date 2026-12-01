@@ -27,6 +27,15 @@ export const ICONS = {
   trash: svg('<path d="M4.5 6.5h15M9.5 6V4.5h5V6M6.5 6.5 7.5 20h9l1-13.5M10 10v6.5M14 10v6.5"/>'),
   combine: svg('<path d="M4 3.5h7l2.5 2.5V11"/><path d="M4 3.5V13h5"/><rect x="10" y="10" width="10.5" height="10.5" rx="1.3"/><path d="M15.25 12.75v5.5M12.5 15.5h5.5"/>'),
   splitPdf: svg('<path d="M14 3.5H5a1.5 1.5 0 0 0-1.5 1.5v14A1.5 1.5 0 0 0 5 20.5h14a1.5 1.5 0 0 0 1.5-1.5V9.5L14 3.5Z"/><path d="M14 3.5v6h6"/><path d="M3 13.5h18" stroke-dasharray="2.5 2"/>'),
+  book: svg('<path d="M2.5 5.5A2 2 0 0 1 4.5 4H10a2 2 0 0 1 2 2v13.5a1.5 1.5 0 0 0-1.5-1.5H4.5a2 2 0 0 1-2-2V5.5Z"/><path d="M21.5 5.5A2 2 0 0 0 19.5 4H14a2 2 0 0 0-2 2v13.5a1.5 1.5 0 0 1 1.5-1.5h6a2 2 0 0 0 2-2V5.5Z"/>'),
+  scroll: svg('<rect x="5" y="3.5" width="14" height="8" rx="1.2"/><rect x="5" y="13.5" width="14" height="7" rx="1.2"/>'),
+  cover: svg('<rect x="3.5" y="5" width="7" height="14" rx="1.2" stroke-dasharray="2.5 2"/><rect x="13.5" y="5" width="7" height="14" rx="1.2"/>'),
+  tone: svg('<circle cx="12" cy="12" r="8"/><path d="M12 4v16"/><path d="M12 7.5a4.5 4.5 0 0 1 0 9Z" fill="currentColor" stroke="none"/>'),
+  grid: svg('<rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/>'),
+  list: svg('<path d="M4.5 6.5h15M4.5 12h15M4.5 17.5h15"/>'),
+  markup: svg('<path d="m14.5 5.5 4 4L9 19H5v-4l9.5-9.5Z"/><path d="m12.5 7.5 4 4"/>'),
+  chevronLeft: svg('<path d="m15 6-6 6 6 6"/>'),
+  chevronRight: svg('<path d="m9 6 6 6-6 6"/>'),
 };
 
 export function applyIcons(map) {
