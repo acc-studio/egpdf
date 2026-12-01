@@ -89,6 +89,19 @@ export function initMobile() {
   let hudHidden = false;
   let markupOpen = false;
   let bookOptsOpen = false;
+  let lastImmersive = null;
+  let wasInBookScreen = false;
+
+  const syncImmersive = (enabled) => {
+    const next = !!enabled;
+    if (next === lastImmersive) return;
+    lastImmersive = next;
+    EgPdf.setImmersive({ enabled: next }).catch(() => {});
+    if (next) {
+      setTimeout(() => shell.refitAll(), 150);
+      setTimeout(() => shell.refitAll(), 380);
+    }
+  };
 
   const applyReadTone = (tone) => {
     readTonePref = tone === 'sepia' || tone === 'night' ? tone : 'original';
@@ -301,9 +314,17 @@ export function initMobile() {
 
   function updateBookBar() {
     const tab = shell.getActive();
-    const isBook = !!tab && tab.view.isBookMode() && !homeVisible()
+    const inBookScreen = !!tab && tab.view.isBookMode() && !homeVisible();
+    const isBook = inBookScreen
       && !document.documentElement.classList.contains('fold-tabletop') && !toolActive();
-    document.body.classList.toggle('m-book-mode', !!tab && tab.view.isBookMode() && !homeVisible());
+    document.body.classList.toggle('m-book-mode', inBookScreen);
+    syncImmersive(inBookScreen);
+    if (inBookScreen && !wasInBookScreen) {
+      wasInBookScreen = true;
+      setHudHidden(true);
+    } else if (!inBookScreen && wasInBookScreen) {
+      wasInBookScreen = false;
+    }
     bookBar.classList.toggle('hidden', !isBook);
     if (!isBook) {
       if (bookOptsOpen) setBookOptsOpen(false);
@@ -659,6 +680,7 @@ export function initMobile() {
       setBookOptsOpen(false);
       setMarkupOpen(false);
       setHudHidden(false);
+      syncImmersive(false);
       renderOpenDocs();
       refreshList();
     } else {
@@ -864,9 +886,25 @@ export function initMobile() {
   let tapTimer = null;
   let lastTapTime = 0;
   let lastTapPos = [0, 0];
+  let lastTouchTime = 0;
 
   const isInteractiveTarget = (target) =>
-    !!target.closest('a, button, input, textarea, select, .annotationLayer section, .edit-item, .note-card, #selection-popup');
+    !!target.closest('a, button, input, textarea, select, .annotationLayer a, .annotationLayer button, .annotationLayer input, .annotationLayer textarea, .annotationLayer select, .annotationLayer .textAnnotation, .annotationLayer .popup, .edit-item, .note-card, #selection-popup');
+
+  const handleBookZoneTap = (tab, scrollEl, clientX, canTurn) => {
+    const r = scrollEl.getBoundingClientRect();
+    const rx = (clientX - r.left) / Math.max(1, r.width);
+    if (canTurn && rx < 0.32) {
+      if (tab.view.canStep(-1)) tab.view.stepPage(-1);
+      return true;
+    }
+    if (canTurn && rx > 0.68) {
+      if (tab.view.canStep(1)) tab.view.stepPage(1);
+      return true;
+    }
+    setHudHidden(!hudHidden);
+    return false;
+  };
 
   viewRoot.addEventListener('touchstart', (e) => {
     if (e.touches.length === 2 && !toolActive()) {
@@ -987,6 +1025,21 @@ export function initMobile() {
       return;
     }
     if (!s.mode && Math.abs(s.dx) < 10 && Math.abs(s.dy) < 10) {
+      lastTouchTime = performance.now();
+      const selNow = window.getSelection();
+      if (selNow && !selNow.isCollapsed) return;
+      const r = s.el.getBoundingClientRect();
+      const rx = (s.x0 - r.left) / Math.max(1, r.width);
+
+      // Left/right thirds turn pages immediately with zero double-tap delay.
+      if (s.canSwipe && (rx < 0.32 || rx > 0.68)) {
+        clearTimeout(tapTimer);
+        tapTimer = null;
+        lastTapTime = 0;
+        handleBookZoneTap(s.tab, s.el, s.x0, true);
+        return;
+      }
+
       const now = performance.now();
       const nearPrev = Math.hypot(s.x0 - lastTapPos[0], s.y0 - lastTapPos[1]) < 42;
       if (now - lastTapTime < 280 && nearPrev) {
@@ -1001,9 +1054,9 @@ export function initMobile() {
         } else {
           let anchor = null;
           for (const h of view.holders) {
-            const r = h.getBoundingClientRect();
-            if (s.x0 >= r.left && s.x0 <= r.right && s.y0 >= r.top && s.y0 <= r.bottom) {
-              anchor = { n: +h.dataset.page, rx: (s.x0 - r.left) / r.width, ry: (s.y0 - r.top) / r.height };
+            const hr = h.getBoundingClientRect();
+            if (s.x0 >= hr.left && s.x0 <= hr.right && s.y0 >= hr.top && s.y0 <= hr.bottom) {
+              anchor = { n: +h.dataset.page, rx: (s.x0 - hr.left) / hr.width, ry: (s.y0 - hr.top) / hr.height };
               break;
             }
           }
@@ -1027,15 +1080,7 @@ export function initMobile() {
         tapTimer = null;
         const sel = window.getSelection();
         if (sel && !sel.isCollapsed) return;
-        const r = s.el.getBoundingClientRect();
-        const rx = (s.x0 - r.left) / Math.max(1, r.width);
-        if (s.canSwipe && rx < 0.14 && s.tab.view.canStep(-1)) {
-          s.tab.view.stepPage(-1);
-        } else if (s.canSwipe && rx > 0.86 && s.tab.view.canStep(1)) {
-          s.tab.view.stepPage(1);
-        } else {
-          setHudHidden(!hudHidden);
-        }
+        setHudHidden(!hudHidden);
       }, 250);
     }
   };
@@ -1047,6 +1092,19 @@ export function initMobile() {
   viewRoot.addEventListener('touchcancel', () => {
     endPinch();
     endSwipe();
+  });
+
+  // Mouse / trackpad / S-Pen click-to-turn in Book Mode
+  viewRoot.addEventListener('click', (e) => {
+    if (performance.now() - lastTouchTime < 500) return;
+    if (toolActive() || isInteractiveTarget(e.target)) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) return;
+    const scrollEl = e.target.closest('.doc-scroll');
+    const tab = scrollEl && shell.getTabs().find((t) => t.view.el === scrollEl);
+    if (!tab || !tab.view.isBookMode()) return;
+    const canTurn = tab.view.fitMode || !scrollEl.classList.contains('book-zoomed');
+    handleBookZoneTap(tab, scrollEl, e.clientX, canTurn);
   });
 
   // ---- Android back button --------------------------------------------------

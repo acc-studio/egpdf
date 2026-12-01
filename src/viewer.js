@@ -141,7 +141,8 @@ export class DocView {
   getSpineGap() {
     if (this.baseSizes.length <= 1) return 0;
     const raw = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--fold-hinge-w'));
-    return Number.isFinite(raw) && raw >= 0 ? raw : 4;
+    if (Number.isFinite(raw) && raw >= 0) return raw;
+    return document.documentElement.classList.contains('mobile') ? 2 : 4;
   }
 
   computeSpreads() {
@@ -449,8 +450,9 @@ export class DocView {
     const cw = this.el.clientWidth;
     const ch = this.el.clientHeight;
     if (cw <= 0 || ch <= 0) return 1;
-    const padX = cw >= 580 ? 28 : 12;
-    const padY = cw >= 580 ? 24 : 16;
+    const mobile = document.documentElement.classList.contains('mobile');
+    const padX = mobile ? 2 : (cw >= 580 ? 20 : 10);
+    const padY = mobile ? 2 : (cw >= 580 ? 18 : 12);
     if (this.baseSizes.length <= 1) {
       const s = this.baseSizes[0] || { w: 600, h: 800 };
       return Math.min(6, Math.max(0.2, Math.min((cw - padX * 2) / s.w, (ch - padY * 2) / s.h)));

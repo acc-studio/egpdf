@@ -80,7 +80,7 @@ if (ANDROID) {
   // phone viewport (pinch-zoom is handled by the viewer, not the page) + the
   // mobile layout on top of the desktop stylesheet
   html = html
-    .replace('<meta charset="UTF-8" />', '<meta charset="UTF-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />')
+    .replace('<meta charset="UTF-8" />', '<meta charset="UTF-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />')
     .replace('<link rel="stylesheet" href="src/styles.css" />', '<link rel="stylesheet" href="src/styles.css" />\n  <link rel="stylesheet" href="src/mobile.css" />');
 }
 writeFileSync(`${OUT}/index.html`, html);

@@ -905,6 +905,31 @@ paneEls.forEach((pane, i) => {
   });
 });
 
+// Desktop/Web Book Mode click-to-turn on left/right thirds
+let bookClickDown = null;
+$('viewer-root').addEventListener('pointerdown', (e) => {
+  if (document.documentElement.classList.contains('mobile') || e.button !== 0) {
+    bookClickDown = null;
+    return;
+  }
+  bookClickDown = [e.clientX, e.clientY];
+});
+$('viewer-root').addEventListener('click', (e) => {
+  if (document.documentElement.classList.contains('mobile')) return;
+  if (editState.tool !== 'select' || !active?.view.isBookMode()) return;
+  if (e.target.closest('a, button, input, textarea, select, .annotationLayer a, .annotationLayer button, .annotationLayer input, .annotationLayer textarea, .annotationLayer select, .annotationLayer .textAnnotation, .annotationLayer .popup, .edit-item, .note-card, #selection-popup')) return;
+  if (bookClickDown && Math.hypot(e.clientX - bookClickDown[0], e.clientY - bookClickDown[1]) >= 6) return;
+  const sel = window.getSelection();
+  if (sel && !sel.isCollapsed) return;
+  const scrollEl = e.target.closest('.doc-scroll');
+  if (!scrollEl || scrollEl !== active.view.el) return;
+  if (!active.view.fitMode && scrollEl.classList.contains('book-zoomed')) return;
+  const r = scrollEl.getBoundingClientRect();
+  const rx = (e.clientX - r.left) / Math.max(1, r.width);
+  if (rx < 0.32 && active.view.canStep(-1)) active.view.stepPage(-1);
+  else if (rx > 0.68 && active.view.canStep(1)) active.view.stepPage(1);
+});
+
 for (const btn of document.querySelectorAll('.tool')) {
   btn.addEventListener('click', () => {
     const tool = btn.dataset.tool;

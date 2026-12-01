@@ -30,13 +30,20 @@ import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.util.Base64;
 import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
 
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResult;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.core.content.IntentCompat;
+import androidx.core.graphics.Insets;
 import androidx.core.util.Consumer;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.window.java.layout.WindowInfoTrackerCallbackAdapter;
 import androidx.window.layout.DisplayFeature;
 import androidx.window.layout.FoldingFeature;
@@ -102,9 +109,12 @@ public class EgPdfPlugin extends Plugin {
     private WindowLayoutInfo lastLayoutInfo;
     private String lastFoldJson = "";
     private View.OnLayoutChangeListener webViewLayoutListener;
+    private static volatile EgPdfPlugin activeInstance;
+    private boolean immersiveMode = false;
 
     @Override
     public void load() {
+        activeInstance = this;
         // Back goes to the web layer, which decides: close a panel, go home,
         // or leave the app (exitApp).
         getActivity().getOnBackPressedDispatcher().addCallback(getActivity(), new OnBackPressedCallback(true) {
@@ -118,6 +128,37 @@ public class EgPdfPlugin extends Plugin {
             pendingFiles.addAll(filesFromIntent(launch));
             // consumed: a recreated activity must not reopen the same files
             getActivity().setIntent(new Intent(Intent.ACTION_MAIN));
+        }
+
+        Activity act = getActivity();
+        if (act != null) {
+            act.runOnUiThread(() -> {
+                Window window = act.getWindow();
+                WindowCompat.setDecorFitsSystemWindows(window, false);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    WindowManager.LayoutParams lp = window.getAttributes();
+                    lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                    window.setAttributes(lp);
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    WindowManager.LayoutParams lp = window.getAttributes();
+                    lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                    window.setAttributes(lp);
+                }
+                ViewCompat.setOnApplyWindowInsetsListener(window.getDecorView(), (v, insets) -> {
+                    Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+                    Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
+                    boolean kb = insets.isVisible(WindowInsetsCompat.Type.ime());
+                    if (immersiveMode) {
+                        v.setPadding(0, 0, 0, kb ? ime.bottom : 0);
+                    } else {
+                        v.setPadding(sys.left, sys.top, sys.right, kb ? ime.bottom : sys.bottom);
+                    }
+                    return new WindowInsetsCompat.Builder(insets)
+                        .setInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout(), Insets.of(0, 0, 0, 0))
+                        .build();
+                });
+                applyImmersive();
+            });
         }
     }
 
@@ -170,9 +211,58 @@ public class EgPdfPlugin extends Plugin {
     }
 
     @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        if (immersiveMode && getActivity() != null) {
+            getActivity().runOnUiThread(this::applyImmersive);
+        }
+    }
+
+    @Override
     protected void handleOnConfigurationChanged(Configuration newConfig) {
         super.handleOnConfigurationChanged(newConfig);
+        if (getActivity() != null) {
+            getActivity().runOnUiThread(this::applyImmersive);
+        }
         main.post(() -> emitFoldState(false));
+    }
+
+    public static void onHostWindowFocusChanged(boolean hasFocus) {
+        EgPdfPlugin inst = activeInstance;
+        if (hasFocus && inst != null && inst.immersiveMode && inst.getActivity() != null) {
+            inst.getActivity().runOnUiThread(inst::applyImmersive);
+        }
+    }
+
+    private void applyImmersive() {
+        Activity act = getActivity();
+        if (act == null) return;
+        Window window = act.getWindow();
+        if (window == null) return;
+        View decor = window.getDecorView();
+        WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(window, decor);
+        ctrl.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        int night = act.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        boolean lightBars = night != Configuration.UI_MODE_NIGHT_YES;
+        ctrl.setAppearanceLightStatusBars(lightBars);
+        ctrl.setAppearanceLightNavigationBars(lightBars);
+        if (immersiveMode) {
+            ctrl.hide(WindowInsetsCompat.Type.systemBars());
+        } else {
+            ctrl.show(WindowInsetsCompat.Type.systemBars());
+        }
+        ViewCompat.requestApplyInsets(decor);
+        main.postDelayed(() -> emitFoldState(true), 120);
+    }
+
+    @PluginMethod
+    public void setImmersive(PluginCall call) {
+        immersiveMode = call.getBoolean("enabled", false);
+        Activity act = getActivity();
+        if (act != null) {
+            act.runOnUiThread(this::applyImmersive);
+        }
+        call.resolve();
     }
 
     private void onWindowLayoutInfo(WindowLayoutInfo info) {

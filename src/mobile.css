@@ -77,6 +77,16 @@ body.m-book-mode.m-hud-hidden #m-top {
 .mobile .doc-scroll { padding: 8px 0 96px 0; touch-action: pan-x pan-y; }
 .mobile .doc-scroll.book-mode { padding: 0; touch-action: none; }
 .mobile .doc-scroll.book-mode.book-zoomed { touch-action: pan-x pan-y; }
+.mobile .book-stage { padding: 0; }
+html.mobile.fold-book .book-spine { width: var(--fold-hinge-w, 6px); }
+html.mobile.fold-has-hinge .doc-scroll.book-mode:not(.book-zoomed) .book-left {
+  width: var(--fold-left-w, 50%);
+  justify-content: flex-end;
+}
+html.mobile.fold-has-hinge .doc-scroll.book-mode:not(.book-zoomed) .book-right {
+  width: var(--fold-right-w, 50%);
+  justify-content: flex-start;
+}
 .mobile .page-holder { margin-bottom: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.16); }
 .mobile .doc-scroll.book-mode .page-holder { margin-bottom: 0; }
 .mobile .edit-layer.tool-active { touch-action: none; }

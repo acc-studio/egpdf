@@ -112,10 +112,11 @@ export function initFoldable({ nativePlugin = null, onChange = null } = {}) {
 
     const style = root.style;
     const hr = s.hingeRect;
+    const mobile = root.classList.contains('mobile');
     if (s.foldOrientation === 'vertical' && hr && typeof hr.leftRatio === 'number') {
       const leftPx = Math.round(hr.leftRatio * s.width);
       const rawW = Math.round((hr.widthRatio || 0) * s.width);
-      const minW = s.posture === 'book' ? 24 : (s.isSeparating ? 16 : 6);
+      const minW = s.posture === 'book' ? 6 : (s.isSeparating ? 12 : 2);
       const hingeW = Math.max(rawW, minW);
       style.setProperty('--fold-hinge-x', `${leftPx}px`);
       style.setProperty('--fold-hinge-w', `${hingeW}px`);
@@ -123,7 +124,7 @@ export function initFoldable({ nativePlugin = null, onChange = null } = {}) {
       style.setProperty('--fold-right-w', `${Math.max(120, s.width - leftPx - hingeW)}px`);
     } else {
       style.setProperty('--fold-hinge-x', '50%');
-      style.setProperty('--fold-hinge-w', s.posture === 'book' ? '24px' : '4px');
+      style.setProperty('--fold-hinge-w', s.posture === 'book' ? '6px' : (mobile ? '2px' : '4px'));
       style.removeProperty('--fold-left-w');
       style.removeProperty('--fold-right-w');
     }

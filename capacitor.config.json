@@ -5,5 +5,10 @@
   "android": {
     "allowMixedContent": false,
     "captureInput": false
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "disable"
+    }
   }
 }

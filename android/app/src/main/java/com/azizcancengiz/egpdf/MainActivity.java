@@ -10,4 +10,10 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(EgPdfPlugin.class);
         super.onCreate(savedInstanceState);
     }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        EgPdfPlugin.onHostWindowFocusChanged(hasFocus);
+    }
 }

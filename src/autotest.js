@@ -585,6 +585,21 @@ export async function maybeRunAutotest(ctx) {
     const stepPageNum = bookTab.view.currentPageNum;
     const stepSpreadIdx = bookTab.view.currentSpreadIndex;
 
+    // Click-to-turn: left side returns to [1, 2], right side advances back to [3, null]
+    const scrollEl = bookTab.view.el;
+    const sr = scrollEl.getBoundingClientRect();
+    const clickZone = (x, y) => {
+      const target = document.elementFromPoint(x, y) || scrollEl;
+      target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, clientX: x, clientY: y }));
+      target.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, clientX: x, clientY: y }));
+    };
+    clickZone(sr.left + 8, sr.top + 40);
+    await waitFor(() => bookTab.view.currentSpreadIndex === 0, 'book click left to spread 0');
+    const clickBackPage = bookTab.view.currentPageNum;
+    clickZone(sr.right - 8, sr.top + 40);
+    await waitFor(() => bookTab.view.currentSpreadIndex === 1, 'book click right to spread 1');
+    const clickNextPage = bookTab.view.currentPageNum;
+
     ctx.setCoverPage(true);
     const coverSpread0 = bookTab.view.spreads[0];
     bookTab.view.scrollToPage(2);
@@ -599,6 +614,8 @@ export async function maybeRunAutotest(ctx) {
       sideBySide,
       stepPageNum,
       stepSpreadIdx,
+      clickBackPage,
+      clickNextPage,
       coverFirstNull: coverSpread0?.[0] === null && coverSpread0?.[1] === 1,
       coverSideBySide,
       restoredMode: bookTab.view.viewMode,

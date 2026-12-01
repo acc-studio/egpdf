@@ -176,6 +176,7 @@ const checks = [
   ['udf: numbered list and table cells rendered', r.udf?.numbered === true && r.udf?.table === true],
   ['book: two pages rendered side-by-side', r.book?.sideBySide === true],
   ['book: spread stepping advances to page 3', r.book?.stepPageNum === 3 && r.book?.stepSpreadIdx === 1],
+  ['book: clicking left/right turns spreads', r.book?.clickBackPage === 1 && r.book?.clickNextPage === 3],
   ['book: cover-page mode pairs [null, 1] then [2, 3]',
     r.book?.coverFirstNull === true && r.book?.coverSideBySide === true],
   ['book: switches back to scroll mode preserving page',
