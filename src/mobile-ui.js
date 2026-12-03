@@ -13,6 +13,7 @@ import { ICONS } from './icons.js';
 import { EgPdf } from './native-android.js';
 import { DocView } from './viewer.js';
 import { initFoldable } from './foldable.js';
+import { getAllProgress, docKey } from './journal.js';
 
 const $ = (id) => document.getElementById(id);
 const svg = (inner) => `<svg viewBox="0 0 24 24" aria-hidden="true">${inner}</svg>`;
@@ -84,6 +85,7 @@ export function initMobile() {
 
   let foldAutoBook = readPref('egpdf.foldAutoBook', true);
   let coverPagePref = readPref('egpdf.coverPage', false);
+  let coverDisplayPref = readPref('egpdf.coverDisplay', false);
   let readTonePref = readPref('egpdf.readTone', 'original');
   let homeLayoutPref = readPref('egpdf.homeLayout', 'grid');
   let hudHidden = false;
@@ -91,6 +93,7 @@ export function initMobile() {
   let bookOptsOpen = false;
   let lastImmersive = null;
   let wasInBookScreen = false;
+  let lastCoverKey = '';
 
   const syncImmersive = (enabled) => {
     const next = !!enabled;
@@ -101,6 +104,35 @@ export function initMobile() {
       setTimeout(() => shell.refitAll(), 150);
       setTimeout(() => shell.refitAll(), 380);
     }
+  };
+
+  const syncCoverDisplay = async () => {
+    const tab = shell.getActive();
+    const state = foldable.getState();
+    const want = !!coverDisplayPref && state.isUnfolded && state.posture !== 'tabletop'
+      && !homeVisible() && !!tab?.view.isBookMode();
+    if (!want) {
+      if (lastCoverKey !== 'off') {
+        lastCoverKey = 'off';
+        EgPdf.setCoverDisplay({ enabled: false }).catch(() => {});
+      }
+      return;
+    }
+    const key = `${tab.id}:${tab.pdf.numPages}`;
+    if (lastCoverKey === key) return;
+    lastCoverKey = key;
+    let b64 = tab._coverB64 || tab.coverImage?.base64 || null;
+    if (!b64 && tab.view) {
+      b64 = await tab.view.renderCoverBase64(720);
+      if (b64) tab._coverB64 = b64;
+    }
+    if (lastCoverKey !== key) return;
+    EgPdf.setCoverDisplay({
+      enabled: true,
+      imageBase64: b64 || null,
+      title: tab.bookMeta?.title || tab.title.replace(/\.(pdf|epub|udf)$/i, ''),
+      author: tab.bookMeta?.author || '',
+    }).catch(() => {});
   };
 
   const applyReadTone = (tone) => {
@@ -117,7 +149,8 @@ export function initMobile() {
   const setHudHidden = (hide) => {
     hudHidden = !!hide && !homeVisible() && !!shell.getActive()?.view.isBookMode()
       && !toolActive() && !markupOpen && !bookOptsOpen && !sheetOpen()
-      && $('searchbar').classList.contains('hidden') && !shell.isSidebarVisible();
+      && $('searchbar').classList.contains('hidden') && !shell.isSidebarVisible()
+      && !shell.isDrawerVisible();
     document.body.classList.toggle('m-hud-hidden', hudHidden);
   };
 
@@ -128,6 +161,7 @@ export function initMobile() {
     <div id="m-title"><span id="m-title-text"></span><span id="m-dirty">•</span></div>
     <button id="m-page" aria-label="Go to page"></button>
     <button id="m-book-toggle" class="m-pill-btn" aria-label="Toggle Book View">${ICONS.book}<span>Book</span></button>
+    <button id="m-journal-btn" class="m-icon" aria-label="Contents, Bookmarks and Notes">${ICONS.journal}</button>
     <button id="m-markup-btn" class="m-icon" aria-label="Quick markup tools">${ICONS.markup}</button>
     <button id="m-sidebar-btn" class="m-icon" aria-label="Pages">${ICONS.sidebar}</button>
     <button id="m-search" class="m-icon" aria-label="Search">${ICONS.search}</button>
@@ -206,6 +240,8 @@ export function initMobile() {
       <input id="m-book-scrub" type="range" min="0" max="0" value="0" aria-label="Book pages" />
     </div>
     <button id="m-book-info" aria-label="Jump to page">1–2 / 1</button>
+    <button id="m-book-note" class="m-icon" aria-label="Add note">${ICONS.note}</button>
+    <button id="m-book-journal" class="m-icon" aria-label="Contents, Bookmarks and Notes">${ICONS.journal}</button>
     <button id="m-book-settings" class="m-icon" aria-label="Reading options">${ICONS.tone}</button>
     <button id="m-book-next" class="m-book-nav" aria-label="Next spread">${ICONS.chevronRight}</button>`);
   bookBar.id = 'm-book-bar';
@@ -227,9 +263,27 @@ export function initMobile() {
         <button class="m-tone-btn" data-tone="night"><span class="m-swatch m-sw-night"></span>Night</button>
       </div>
     </div>
+    <div id="m-opt-epub" class="m-opt-section hidden">
+      <div class="m-opt-label">Book typography</div>
+      <div class="m-epub-typo">
+        <div class="m-seg m-epub-fam">
+          <button class="m-seg-btn" data-fam="serif"><span>Serif</span></button>
+          <button class="m-seg-btn" data-fam="sans"><span>Sans</span></button>
+        </div>
+        <div class="m-epub-size">
+          <button id="m-epub-smaller" type="button">A-</button>
+          <span id="m-epub-size-val">11.5</span>
+          <button id="m-epub-larger" type="button">A+</button>
+        </div>
+      </div>
+    </div>
     <label class="m-opt-switch">
       <span>Auto Book view when unfolded</span>
       <input type="checkbox" id="m-opt-autobook" />
+    </label>
+    <label class="m-opt-switch">
+      <span><span>Show cover on front screen</span><small id="m-opt-cover-sub" class="m-opt-sub"></small></span>
+      <input type="checkbox" id="m-opt-coverdisplay" />
     </label>`);
   bookOpts.id = 'm-book-opts';
   document.body.appendChild(bookOpts);
@@ -244,14 +298,30 @@ export function initMobile() {
     }
   };
   function syncBookOpts() {
+    const tab = shell.getActive();
     const cover = !!shell.getCoverPage();
-    bookOpts.querySelectorAll('.m-seg-btn').forEach((b) =>
+    bookOpts.querySelectorAll('.m-seg-btn[data-cover]').forEach((b) =>
       b.classList.toggle('active', (b.dataset.cover === '1') === cover));
     applyReadTone(readTonePref);
     $('m-opt-autobook').checked = !!foldAutoBook;
+    $('m-opt-coverdisplay').checked = !!coverDisplayPref;
+    const fs = foldable.getState();
+    $('m-opt-cover-sub').textContent = fs.coverDisplayActive
+      ? 'Active on front display'
+      : fs.coverDisplayAvailable ? 'Outer cover screen ready'
+      : 'Unfold device to project onto front screen';
+
+    const isEpubTab = !!tab?.isEpub;
+    $('m-opt-epub').classList.toggle('hidden', !isEpubTab);
+    if (isEpubTab) {
+      const ep = shell.getEpubPrefs();
+      bookOpts.querySelectorAll('.m-seg-btn[data-fam]').forEach((b) =>
+        b.classList.toggle('active', b.dataset.fam === ep.fontFamily));
+      $('m-epub-size-val').textContent = String(ep.fontSize);
+    }
   }
   bookOpts.addEventListener('click', (e) => {
-    const seg = e.target.closest('.m-seg-btn');
+    const seg = e.target.closest('.m-seg-btn[data-cover]');
     if (seg) {
       coverPagePref = seg.dataset.cover === '1';
       writePref('egpdf.coverPage', coverPagePref);
@@ -260,14 +330,36 @@ export function initMobile() {
       updateBookBar();
       return;
     }
+    const famBtn = e.target.closest('.m-seg-btn[data-fam]');
+    if (famBtn && shell.getActive()?.isEpub) {
+      shell.reformatEpub(shell.getActive(), { fontFamily: famBtn.dataset.fam }).then(syncBookOpts);
+      return;
+    }
     const toneBtn = e.target.closest('.m-tone-btn');
     if (toneBtn) {
       applyReadTone(toneBtn.dataset.tone);
     }
   });
+  $('m-epub-smaller').addEventListener('click', () => {
+    const t = shell.getActive();
+    if (!t?.isEpub) return;
+    const ep = shell.getEpubPrefs();
+    shell.reformatEpub(t, { fontSize: Math.max(9.5, +(ep.fontSize - 1).toFixed(1)) }).then(syncBookOpts);
+  });
+  $('m-epub-larger').addEventListener('click', () => {
+    const t = shell.getActive();
+    if (!t?.isEpub) return;
+    const ep = shell.getEpubPrefs();
+    shell.reformatEpub(t, { fontSize: Math.min(18, +(ep.fontSize + 1).toFixed(1)) }).then(syncBookOpts);
+  });
   $('m-opt-autobook').addEventListener('change', (e) => {
     foldAutoBook = !!e.target.checked;
     writePref('egpdf.foldAutoBook', foldAutoBook);
+  });
+  $('m-opt-coverdisplay').addEventListener('change', (e) => {
+    coverDisplayPref = !!e.target.checked;
+    writePref('egpdf.coverDisplay', coverDisplayPref);
+    syncCoverDisplay().then(() => { if (bookOptsOpen) syncBookOpts(); });
   });
   document.addEventListener('pointerdown', (e) => {
     if (bookOptsOpen && !e.target.closest('#m-book-opts') && !e.target.closest('#m-book-settings')) {
@@ -277,6 +369,8 @@ export function initMobile() {
 
   $('m-book-prev').addEventListener('click', () => shell.getActive()?.view.stepPage(-1));
   $('m-book-next').addEventListener('click', () => shell.getActive()?.view.stepPage(1));
+  $('m-book-note').addEventListener('click', () => { setHudHidden(false); shell.openQuickNote(); });
+  $('m-book-journal').addEventListener('click', () => { setHudHidden(false); shell.toggleDrawer(); });
   $('m-book-settings').addEventListener('click', () => setBookOptsOpen(!bookOptsOpen));
   $('m-book-info').addEventListener('click', () => $('m-page').click());
 
@@ -319,6 +413,7 @@ export function initMobile() {
       && !document.documentElement.classList.contains('fold-tabletop') && !toolActive();
     document.body.classList.toggle('m-book-mode', inBookScreen);
     syncImmersive(inBookScreen);
+    syncCoverDisplay();
     if (inBookScreen && !wasInBookScreen) {
       wasInBookScreen = true;
       setHudHidden(true);
@@ -436,6 +531,9 @@ export function initMobile() {
     ]],
     ['Pages', [
       ['btn-sidebar', 'sidebar', 'Pages'],
+      [() => shell.toggleDrawer(true, 'toc'), ICONS.journal, 'Contents & Notes'],
+      [() => shell.openQuickNote(), ICONS.note, 'Quick note'],
+      [() => shell.toggleBookmark(), ICONS.bookmark, 'Bookmark page'],
       ['btn-rotate-doc', 'rotate', 'Rotate all'],
       ['btn-split-pdf', 'splitPdf', 'Extract pages'],
       ['btn-combine', 'combine', 'Combine'],
@@ -566,9 +664,10 @@ export function initMobile() {
     if ($('m-title-text').textContent !== title) $('m-title-text').textContent = title;
     if ($('m-page').textContent !== page) $('m-page').textContent = page;
     $('m-dirty').style.visibility = tab && shell.isDirty(tab) ? 'visible' : 'hidden';
-    for (const id of ['m-search', 'm-page', 'm-book-toggle', 'm-markup-btn', 'm-sidebar-btn']) {
+    for (const id of ['m-search', 'm-page', 'm-book-toggle', 'm-journal-btn', 'm-markup-btn', 'm-sidebar-btn']) {
       $(id).disabled = !tab;
     }
+    $('m-journal-btn').classList.toggle('active', shell.isDrawerVisible());
     const bt = $('m-book-toggle');
     bt.classList.toggle('active', isBook);
     bt.innerHTML = `${isBook ? ICONS.scroll : ICONS.book}<span>${isBook ? 'Scroll' : 'Book'}</span>`;
@@ -589,6 +688,11 @@ export function initMobile() {
     if (open) setHudHidden(false);
   });
   $('m-book-toggle').addEventListener('click', toggleBookAction);
+  $('m-journal-btn').addEventListener('click', () => {
+    shell.toggleDrawer();
+    setHudHidden(false);
+    updateTop();
+  });
   $('m-markup-btn').addEventListener('click', () => setMarkupOpen(!markupOpen));
   $('m-sidebar-btn').addEventListener('click', () => {
     shell.toggleSidebar();
@@ -621,13 +725,40 @@ export function initMobile() {
     selPopup.classList.add('hidden');
     shell.setStatus('Copied');
   });
-  let selTimer = null;
+  // Suppress selection popup immediately whenever fingers are down (including
+  // while dragging selection handles with Android's magnifier loupe), then
+  // reveal it cleanly clear of the entire selection once settled.
+  let activeTouches = 0;
+  let selSettleTimer = null;
+  document.addEventListener('touchstart', (e) => {
+    if (e.target.closest('#selection-popup')) return;
+    activeTouches = e.touches.length;
+    shell.setSelectionSuppressed(true);
+    clearTimeout(selSettleTimer);
+  }, { capture: true, passive: true });
+  const onTouchRelease = (e) => {
+    activeTouches = e.touches.length;
+    if (activeTouches === 0) {
+      clearTimeout(selSettleTimer);
+      selSettleTimer = setTimeout(() => {
+        shell.setSelectionSuppressed(false);
+        shell.refreshSelectionPopup();
+      }, 220);
+    }
+  };
+  document.addEventListener('touchend', onTouchRelease, { capture: true, passive: true });
+  document.addEventListener('touchcancel', onTouchRelease, { capture: true, passive: true });
   document.addEventListener('selectionchange', () => {
-    clearTimeout(selTimer);
-    selTimer = setTimeout(() => {
-      const sel = window.getSelection();
-      if (sel && !sel.isCollapsed) document.dispatchEvent(new PointerEvent('pointerup'));
-    }, 250);
+    shell.hideSelectionPopup();
+    clearTimeout(selSettleTimer);
+    if (activeTouches === 0) {
+      selSettleTimer = setTimeout(() => {
+        if (activeTouches === 0) {
+          shell.setSelectionSuppressed(false);
+          shell.refreshSelectionPopup();
+        }
+      }, 420);
+    }
   });
 
   $('combine-hint').textContent = 'Long-press a page, then drag it into another document. The original keeps its copy.';
@@ -636,7 +767,7 @@ export function initMobile() {
   const home = el('section', '', `
     <div class="mh-head">
       <div class="mh-brand">egPDF</div>
-      <label class="mh-search mh-search-inline">${ICONS.search}<input id="mh-q" type="search" placeholder="Search PDFs and UDFs on this device" autocomplete="off" /></label>
+      <label class="mh-search mh-search-inline">${ICONS.search}<input id="mh-q" type="search" placeholder="Search PDFs, EPUBs and UDFs" autocomplete="off" /></label>
       <button id="mh-browse" class="m-icon" aria-label="Browse files">${MICONS.folder}</button>
       <button id="mh-about" class="m-icon" aria-label="About">${MICONS.info}</button>
     </div>
@@ -681,6 +812,7 @@ export function initMobile() {
       setMarkupOpen(false);
       setHudHidden(false);
       syncImmersive(false);
+      syncCoverDisplay();
       renderOpenDocs();
       refreshList();
     } else {
@@ -720,19 +852,29 @@ export function initMobile() {
     empty.classList.toggle('hidden', shown.length > 0 || $('mh-recent-bar').classList.contains('hidden'));
     empty.textContent = q ? 'No PDF matches that name.' : 'No PDFs on this device yet.';
     const fresh = Date.now() - 60 * 60 * 1000;
+    const progressMap = getAllProgress();
     for (const f of shown.slice(0, 300)) {
       const row = el('button', useGrid ? 'mh-card-item' : 'mh-row', `
         <div class="mh-thumb">${MICONS.pdf}</div>
         <div class="mh-meta"><div class="mh-name"></div><div class="mh-sub"></div></div>`);
       row.querySelector('.mh-name').textContent = f.name;
       const src = sourceOf(f.path);
-      row.querySelector('.mh-sub').textContent = [src, relTime(f.added), fmtSize(f.size)].filter(Boolean).join(' · ');
+      const prog = progressMap[docKey(f.path, f.name)];
+      const progText = prog && prog.lastPage > 1 ? `${prog.pct}%` : '';
+      row.querySelector('.mh-sub').textContent = [src, relTime(f.added), fmtSize(f.size), progText].filter(Boolean).join(' · ');
+      if (prog && prog.pct > 0) {
+        const bar = el('div', 'mh-progress', `<span style="width:${Math.min(100, prog.pct)}%"></span>`);
+        row.querySelector('.mh-meta').appendChild(bar);
+      }
       if (f.added > fresh) row.classList.add('fresh');
       row._file = f;
       row.addEventListener('click', () => openFile(f, row));
       list.appendChild(row);
       if (/\.udf$/i.test(f.name)) row.querySelector('.mh-thumb').replaceChildren(el('span', 'mh-udf', 'UDF'));
-      else thumbObserver.observe(row);
+      else {
+        if (/\.epub$/i.test(f.name)) row.querySelector('.mh-thumb').replaceChildren(el('span', 'mh-epub', 'EPUB'));
+        thumbObserver.observe(row);
+      }
     }
   }
   $('mh-q').addEventListener('input', renderList);
@@ -847,8 +989,13 @@ export function initMobile() {
         renderList();
       }
       updateTop();
+      syncCoverDisplay();
+      if (bookOptsOpen) syncBookOpts();
       shell.refitAll();
     },
+  });
+  EgPdf.addListener?.('coverDisplayChanged', () => {
+    if (bookOptsOpen) syncBookOpts();
   });
   DocView.MAX_CACHED_PIXELS = foldable.isUnfolded() ? 48e6 : 28e6;
 
@@ -889,7 +1036,7 @@ export function initMobile() {
   let lastTouchTime = 0;
 
   const isInteractiveTarget = (target) =>
-    !!target.closest('a, button, input, textarea, select, .annotationLayer a, .annotationLayer button, .annotationLayer input, .annotationLayer textarea, .annotationLayer select, .annotationLayer .textAnnotation, .annotationLayer .popup, .edit-item, .note-card, #selection-popup');
+    !!target.closest('a, button, input, textarea, select, .book-dogear, .annotationLayer a, .annotationLayer button, .annotationLayer input, .annotationLayer textarea, .annotationLayer select, .annotationLayer .textAnnotation, .annotationLayer .popup, .edit-item, .note-card, #selection-popup');
 
   const handleBookZoneTap = (tab, scrollEl, clientX, canTurn) => {
     const r = scrollEl.getBoundingClientRect();

@@ -71,6 +71,105 @@ const contentXml = `<?xml version="1.0" encoding="UTF-8" ?>
 </template>`;
 writeFileSync(outPath.replace(/\.pdf$/i, '.udf'), zipOne('content.xml', Buffer.from(contentXml, 'utf8')));
 
+// A minimal valid EPUB 3 fixture next to sample.pdf / sample.udf: includes a
+// tiny 1x1 PNG cover image, OPF metadata, two chapters with Turkish + English
+// text, and toc.ncx so EPUB layout, TOC, cover page, dog-ear bookmarking, and
+// journal tests run deterministically offline.
+const coverPng = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEklEQVR42mP8z8AARAwMjDAGAB3wAwHhA85RAAAAAElFTkSuQmCC',
+  'base64',
+);
+const ch1Xhtml = `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>Chapter 1</title></head>
+<body>
+  <h1>Birinci Bölüm: Başlangıç</h1>
+  <p>Bu kitap EPUB okuyucu testi için oluşturulmuştur. Şişli, ığüşöç İĞÜŞÖÇ.</p>
+  <p>The quick brown fox jumps over the lazy dog across peaceful pages.</p>
+</body>
+</html>`;
+const ch2Xhtml = `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>Chapter 2</title></head>
+<body>
+  <h1>Second Chapter: Notes</h1>
+  <p>Highlights and dog-ear bookmarks stay saved locally on this device.</p>
+</body>
+</html>`;
+const opfXml = `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">egpdf-test-epub</dc:identifier>
+    <dc:title>Örnek Kitap</dc:title>
+    <dc:creator>Aziz Can</dc:creator>
+    <dc:language>tr</dc:language>
+    <meta name="cover" content="cover-img" />
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml" />
+    <item id="cover-img" href="cover.png" media-type="image/png" properties="cover-image" />
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml" />
+    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml" />
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="ch1" />
+    <itemref idref="ch2" />
+  </spine>
+</package>`;
+const ncxXml = `<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <docTitle><text>Örnek Kitap</text></docTitle>
+  <navMap>
+    <navPoint id="np1" playOrder="1"><navLabel><text>Birinci Bölüm</text></navLabel><content src="ch1.xhtml" /></navPoint>
+    <navPoint id="np2" playOrder="2"><navLabel><text>Second Chapter</text></navLabel><content src="ch2.xhtml" /></navPoint>
+  </navMap>
+</ncx>`;
+const containerXml = `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml" /></rootfiles>
+</container>`;
+
+writeFileSync(outPath.replace(/\.pdf$/i, '.epub'), zipMany([
+  { name: 'mimetype', data: Buffer.from('application/epub+zip'), store: true },
+  { name: 'META-INF/container.xml', data: Buffer.from(containerXml, 'utf8') },
+  { name: 'OEBPS/content.opf', data: Buffer.from(opfXml, 'utf8') },
+  { name: 'OEBPS/toc.ncx', data: Buffer.from(ncxXml, 'utf8') },
+  { name: 'OEBPS/cover.png', data: coverPng },
+  { name: 'OEBPS/ch1.xhtml', data: Buffer.from(ch1Xhtml, 'utf8') },
+  { name: 'OEBPS/ch2.xhtml', data: Buffer.from(ch2Xhtml, 'utf8') },
+]));
+
+function zipMany(entries) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    const data = e.data;
+    const method = e.store ? 0 : 8;
+    const comp = e.store ? data : deflateRawSync(data);
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(crc, 14); local.writeUInt32LE(comp.length, 18); local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    locals.push(local, nameBuf, comp);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(method, 10); central.writeUInt32LE(crc, 16); central.writeUInt32LE(comp.length, 20);
+    central.writeUInt32LE(data.length, 24); central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(central, nameBuf);
+    offset += 30 + nameBuf.length + comp.length;
+  }
+  const centralBuf = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(centralBuf.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, centralBuf, end]);
+}
+
 // single-entry ZIP (deflate), enough for a .udf
 function zipOne(name, data) {
   const nameBuf = Buffer.from(name);

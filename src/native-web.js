@@ -62,10 +62,14 @@ function pickViaInput({ multiple = false, accept = '' } = {}) {
 }
 
 const PDF_TYPES = [{ description: 'PDF documents', accept: { 'application/pdf': ['.pdf'] } }];
-// Open also accepts UYAP documents (.udf), laid out into a PDF by udf.js.
+// Open also accepts EPUB books (.epub) and UYAP documents (.udf).
 const OPEN_TYPES = [{
-  description: 'PDF and UYAP documents',
-  accept: { 'application/pdf': ['.pdf'], 'application/octet-stream': ['.udf'] },
+  description: 'PDF, EPUB and UYAP documents',
+  accept: {
+    'application/pdf': ['.pdf'],
+    'application/epub+zip': ['.epub'],
+    'application/octet-stream': ['.udf'],
+  },
 }];
 
 // ---- OCR (tesseract.js in a Web Worker, models served as static assets) -----
@@ -130,7 +134,7 @@ export function createNativeWeb() {
           return handles.map((h) => register({ name: h.name, fsHandle: h }));
         } catch { return []; } // cancelled
       }
-      const files = await pickViaInput({ multiple: true, accept: '.pdf,.udf,application/pdf' });
+      const files = await pickViaInput({ multiple: true, accept: '.pdf,.epub,.udf,application/pdf,application/epub+zip' });
       return files.map((f) => register({ name: f.name, file: f }));
     },
 

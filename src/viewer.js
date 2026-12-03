@@ -76,12 +76,14 @@ export class DocView {
     this.onZoom = opts.onZoom || (() => {});
     this.onScroll = opts.onScroll || (() => {});
     this.onSpreadChange = opts.onSpreadChange || (() => {});
+    this.onToggleBookmark = opts.onToggleBookmark || (() => {});
     this.viewMode = opts.viewMode === 'book' ? 'book' : 'scroll';
     this.coverPage = !!opts.coverPage;
     this.spreads = [];
     this.currentSpreadIndex = 0;
     this._bookStage = null;
     this._spreadEls = [];
+    this._dogEarBtn = null;
     const pref = DocView.PERSIST_ZOOM ? savedZoomPref() : null;
     if (pref && !pref.fit) {
       this.scale = pref.scale;
@@ -239,6 +241,54 @@ export class DocView {
     return blank;
   }
 
+  _ensureDogEarBtn() {
+    if (this._dogEarBtn) return this._dogEarBtn;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'book-dogear';
+    btn.title = 'Bookmark page (D)';
+    btn.setAttribute('aria-label', 'Bookmark page');
+    btn.innerHTML = '<span class="book-dogear-cut"></span><span class="book-dogear-flap"></span>';
+    btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    btn.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
+    btn.addEventListener('touchend', (e) => e.stopPropagation(), { passive: true });
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const target = this.getBookmarkTargetPage();
+      if (target) this.onToggleBookmark(target);
+    });
+    this._dogEarBtn = btn;
+    return btn;
+  }
+
+  getBookmarkTargetPage() {
+    if (!this.holders.length) return 0;
+    if (this.isBookMode()) {
+      const sp = this.spreads[this.currentSpreadIndex];
+      if (sp) return sp[1] || sp[0] || this.currentPageNum;
+    }
+    return this.currentPageNum;
+  }
+
+  mountDogEar() {
+    if (!this.isBookMode()) {
+      this._dogEarBtn?.remove();
+      return;
+    }
+    const target = this.getBookmarkTargetPage();
+    const holder = target ? this.holders[target - 1] : null;
+    if (!holder) return;
+    const btn = this._ensureDogEarBtn();
+    if (btn.parentElement !== holder || holder.lastElementChild !== btn) {
+      holder.appendChild(btn);
+    }
+  }
+
+  setBookmarked(on) {
+    this._ensureDogEarBtn().classList.toggle('bookmarked', !!on);
+  }
+
   _buildBookDom() {
     this.observer?.disconnect();
     this.el.classList.add('book-mode');
@@ -282,6 +332,7 @@ export class DocView {
   }
 
   _buildScrollDom() {
+    this._dogEarBtn?.remove();
     this.el.classList.remove('book-mode', 'book-zoomed');
     this._bookStage = null;
     this._spreadEls = [];
@@ -364,6 +415,7 @@ export class DocView {
       el.classList.remove('turn-next', 'turn-prev');
       el.classList.toggle('active', i === clamped);
     });
+    this.mountDogEar();
     const activeEl = this._spreadEls[clamped];
     if (activeEl && animDir !== 0) {
       const cls = animDir > 0 ? 'turn-next' : 'turn-prev';
@@ -709,6 +761,7 @@ export class DocView {
 
       holder._viewport = viewport;
       holder._rendered = true;
+      if (this.isBookMode()) this.mountDogEar();
       dbg(`rp p${n} done`);
       this.scheduleEvict();
       this.onPageRendered(n, holder);
@@ -734,8 +787,40 @@ export class DocView {
     const canvas = holder.querySelector('canvas');
     if (canvas) holder.replaceChildren(canvas);
     else holder.replaceChildren();
+    if (this.isBookMode()) this.mountDogEar();
     holder._rendered = false;
     holder._viewport = null;
+  }
+
+  async renderCoverBase64(maxWidth = 720) {
+    try {
+      const page = await this.pdf.getPage(1);
+      const vp1 = page.getViewport({ scale: 1 });
+      const scale = Math.min(3, Math.max(0.4, maxWidth / Math.max(1, vp1.width)));
+      const vp = page.getViewport({ scale });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.floor(vp.width));
+      canvas.height = Math.max(1, Math.floor(vp.height));
+      const ctx = canvas.getContext('2d', { alpha: false });
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      return canvas.toDataURL('image/jpeg', 0.88).split(',')[1] || null;
+    } catch {
+      return null;
+    }
+  }
+
+  pulseJournalItem(journalId) {
+    if (!journalId) return;
+    setTimeout(() => {
+      for (const el of this.el.querySelectorAll(`.edit-item[data-journal-id="${CSS.escape(journalId)}"]`)) {
+        el.classList.remove('egp-pulse');
+        void el.offsetWidth;
+        el.classList.add('egp-pulse');
+        setTimeout(() => el.classList.remove('egp-pulse'), 1400);
+      }
+    }, 120);
   }
 
   destroyPage(n) {
@@ -817,4 +902,30 @@ function decorateCommentPopups(annotDiv) {
       }
     }
   }).observe(annotDiv, { childList: true, subtree: true });
+}
+
+export async function extractPdfOutline(pdf) {
+  const out = [];
+  try {
+    const outline = await pdf.getOutline();
+    if (!Array.isArray(outline) || !outline.length) return out;
+    const resolvePage = async (dest) => {
+      try {
+        const exp = typeof dest === 'string' ? await pdf.getDestination(dest) : dest;
+        if (!Array.isArray(exp) || exp[0] == null) return null;
+        const ref = exp[0];
+        const idx = typeof ref === 'object' ? await pdf.getPageIndex(ref) : ref;
+        return Number.isInteger(idx) ? idx + 1 : null;
+      } catch { return null; }
+    };
+    const walk = async (items, level) => {
+      for (const it of items) {
+        const page = it.dest ? await resolvePage(it.dest) : null;
+        if (it.title && page) out.push({ title: String(it.title).trim(), page, level });
+        if (Array.isArray(it.items) && it.items.length) await walk(it.items, Math.min(3, level + 1));
+      }
+    };
+    await walk(outline, 0);
+  } catch { /* outline missing or unreadable */ }
+  return out;
 }

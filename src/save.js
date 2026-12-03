@@ -4,6 +4,7 @@ import {
 } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import { pdfjsLib } from './viewer.js';
+import { HIGHLIGHT_COLORS } from './edits.js';
 
 // Per-family font loader: embeds the matching system TTF (subset) so text
 // edits keep their chosen face and non-ASCII text (ğ, ş, İ, …) survives.
@@ -305,9 +306,10 @@ export async function buildSavedPdf(tab) {
         page.drawRectangle({ x: r.x, y: r.y, width: r.w, height: r.h, color: rgb(1, 1, 1) });
       } else if (e.kind === 'highlight') {
         const r = remapRect(e);
+        const [cr, cg, cb] = (HIGHLIGHT_COLORS[e.color || 'yellow'] || HIGHLIGHT_COLORS.yellow).rgb;
         page.drawRectangle({
           x: r.x, y: r.y, width: r.w, height: r.h,
-          color: rgb(1, 0.84, 0.2), opacity: 0.35, blendMode: BlendMode.Multiply,
+          color: rgb(cr, cg, cb), opacity: 0.35, blendMode: BlendMode.Multiply,
         });
       } else if (e.kind === 'note') {
         const [x, yTop] = remapPoint(e.x, e.yTop);

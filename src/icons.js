@@ -36,6 +36,10 @@ export const ICONS = {
   markup: svg('<path d="m14.5 5.5 4 4L9 19H5v-4l9.5-9.5Z"/><path d="m12.5 7.5 4 4"/>'),
   chevronLeft: svg('<path d="m15 6-6 6 6 6"/>'),
   chevronRight: svg('<path d="m9 6 6 6-6 6"/>'),
+  bookmark: svg('<path d="M6 4.5A1.5 1.5 0 0 1 7.5 3h9A1.5 1.5 0 0 1 18 4.5V21l-6-4-6 4V4.5Z"/>'),
+  journal: svg('<path d="M5 4.5h11a2 2 0 0 1 2 2v13a1.5 1.5 0 0 1-1.5 1.5H5a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1Z"/><path d="M8.5 4.5v16M11.5 9h3.5M11.5 12.5h3.5"/>'),
+  coverScreen: svg('<rect x="3" y="5" width="7" height="14" rx="1.2"/><rect x="12" y="4" width="9" height="16" rx="1.4"/><path d="M5 9h3M5 12h3"/>'),
+  copy: svg('<rect x="9" y="9" width="11" height="11" rx="1.5"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>'),
 };
 
 export function applyIcons(map) {

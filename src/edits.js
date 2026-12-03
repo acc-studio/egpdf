@@ -9,6 +9,13 @@
 //   image     {page, x, yTop, w, h, data(b64), mime}
 //   note      {page, x, yTop, text, author, date(ISO)} — saved as a real PDF comment annotation
 
+export const HIGHLIGHT_COLORS = {
+  yellow: { css: 'rgba(255, 214, 51, 0.44)', rgb: [1, 0.84, 0.2], hex: '#ffd633', label: 'Yellow' },
+  green: { css: 'rgba(107, 229, 150, 0.42)', rgb: [0.42, 0.9, 0.59], hex: '#6be596', label: 'Green' },
+  blue: { css: 'rgba(107, 182, 255, 0.42)', rgb: [0.42, 0.71, 1], hex: '#6bb6ff', label: 'Blue' },
+  pink: { css: 'rgba(255, 143, 184, 0.42)', rgb: [1, 0.56, 0.72], hex: '#ff8fb8', label: 'Pink' },
+};
+
 export const editState = {
   tool: 'select',
   textSize: 14,
@@ -158,22 +165,81 @@ function linesOnHolder(lines, holder) {
 }
 
 // Turn the current text selection into highlight/redact/whiteout rects.
-export function addSelectionRects(tab, kind) {
+export function addSelectionRects(tab, kind, opts = {}) {
+  const res = addSelectionHighlight(tab, { ...opts, kind });
+  return res.count;
+}
+
+export function addSelectionHighlight(tab, opts = {}) {
+  const kind = opts.kind || 'highlight';
+  const color = opts.color || 'yellow';
+  const sel = window.getSelection();
+  const quote = (sel?.toString() || '').replace(/\s+/g, ' ').trim();
   const lines = selectionLineRects();
   let count = 0;
   const pages = new Set();
+  const edits = [];
+  const rects = [];
+  let anchor = null;
   for (const holder of tab.view.holders) {
     if (!holder._rendered || !holder._viewport) continue;
     for (const local of linesOnHolder(lines, holder)) {
       const r = cssRectToPdf(holder._viewport, local.left, local.top, local.w, local.h);
-      addEdit(tab, { kind, page: +holder.dataset.page, ...r });
+      const item = { kind, page: +holder.dataset.page, ...r };
+      if (kind === 'highlight') {
+        item.color = color;
+        if (quote) item.quote = quote;
+        if (opts.journalId) item.journalId = opts.journalId;
+        if (opts.note) item.note = opts.note;
+        item.date = opts.date || new Date().toISOString();
+        rects.push({ page: item.page, ...r });
+        if (!anchor) anchor = { page: item.page, x: r.x + r.w, yTop: r.y + r.h };
+      }
+      addEdit(tab, item);
+      edits.push(item);
       pages.add(+holder.dataset.page);
       count++;
     }
   }
   for (const p of pages) tab.view.refreshEditLayer(p);
-  if (count) window.getSelection().removeAllRanges();
-  return count;
+  if (count && opts.clearSelection !== false) window.getSelection().removeAllRanges();
+  return { count, edits, quote, page: edits[0]?.page || tab.view.currentPageNum, rects, anchor };
+}
+
+export function createNoteAt(tab, pageNum, x, yTop, opts = {}) {
+  const edit = addEdit(tab, {
+    kind: 'note',
+    page: pageNum,
+    x,
+    yTop,
+    text: opts.text || '',
+    quote: opts.quote || '',
+    author: opts.author ?? getNoteAuthor(),
+    date: opts.date || new Date().toISOString(),
+    journalId: opts.journalId || null,
+  });
+  tab.view.refreshEditLayer(pageNum);
+  return edit;
+}
+
+export function removeEditsByJournalId(tab, journalId) {
+  if (!tab || !journalId) return 0;
+  const toRemove = tab.edits.filter((e) => e.journalId === journalId);
+  for (const e of toRemove) removeEdit(tab, e);
+  return toRemove.length;
+}
+
+export function recolorEditsByJournalId(tab, journalId, color) {
+  if (!tab || !journalId) return;
+  const pages = new Set();
+  for (const e of tab.edits) {
+    if (e.journalId === journalId && e.kind === 'highlight') {
+      e.color = color;
+      pages.add(e.page);
+    }
+  }
+  for (const p of pages) tab.view.refreshEditLayer(p);
+  changedCb(tab);
 }
 
 // "Edit" selected text: whiteout the selected lines and open a pre-filled,
@@ -526,8 +592,10 @@ function renderItem(tab, edit, layer, viewport, startEditing = false) {
   const el = document.createElement('div');
   el.className = 'edit-item ' + (edit.kind === 'text' ? 'textedit'
     : edit.kind === 'image' ? 'imgedit'
-    : edit.kind === 'note' ? 'noteedit' : edit.kind);
+    : edit.kind === 'note' ? 'noteedit'
+    : edit.kind === 'highlight' ? `highlight hl-${edit.color || 'yellow'}` : edit.kind);
   if (edit.id) el.dataset.editId = edit.id;
+  if (edit.journalId) el.dataset.journalId = edit.journalId;
 
   if (edit.kind === 'redact' || edit.kind === 'whiteout' || edit.kind === 'highlight') {
     const css = rectToCss(viewport, edit);
@@ -611,7 +679,7 @@ function startMove(tab, edit, el, layer, e) {
     el.removeEventListener('pointerup', onUp);
     if (!moved) return;
     const left = parseFloat(el.style.left), top = parseFloat(el.style.top);
-    if (edit.kind === 'redact' || edit.kind === 'whiteout') {
+    if (edit.kind === 'redact' || edit.kind === 'whiteout' || edit.kind === 'highlight') {
       const r = cssRectToPdf(vp, left, top, parseFloat(el.style.width), parseFloat(el.style.height));
       Object.assign(edit, r);
     } else {

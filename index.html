@@ -39,6 +39,7 @@
       <button id="btn-zoom-in" class="icon-btn" title="Zoom in (Ctrl+=)"></button>
       <button id="btn-fit" class="icon-btn" title="Fit width"></button>
       <button id="btn-book" class="icon-btn" title="Book view — two pages side by side (Ctrl+Shift+B)"></button>
+      <button id="btn-journal" class="icon-btn" title="Contents, Bookmarks & Notes (Ctrl+Shift+N)"></button>
     </div>
     <div class="tb-sep"></div>
     <div class="tb-group">
@@ -94,7 +95,7 @@
       <div id="empty-state">
         <div class="empty-card">
           <div class="empty-logo">egPDF</div>
-          <p>Drop a PDF anywhere, or</p>
+          <p>Drop a PDF or EPUB anywhere, or</p>
           <button id="btn-open-empty">Open a file</button>
           <p class="dim small">Ctrl+O</p>
         </div>
@@ -113,9 +114,69 @@
   </div>
 
   <div id="selection-popup" class="hidden">
-    <button class="sp-highlight">Highlight</button>
+    <div class="sp-colors" role="group" aria-label="Highlight color">
+      <button class="sp-color sp-highlight" data-color="yellow" title="Highlight yellow"></button>
+      <button class="sp-color" data-color="green" title="Highlight green"></button>
+      <button class="sp-color" data-color="blue" title="Highlight blue"></button>
+      <button class="sp-color" data-color="pink" title="Highlight pink"></button>
+    </div>
+    <button class="sp-note" title="Highlight and add note">Note</button>
     <button class="sp-edittext">Edit text</button>
     <button class="sp-redact">Redact</button>
+  </div>
+
+  <aside id="reader-drawer" class="hidden" aria-label="Book Contents, Bookmarks and Notes">
+    <div id="drawer-head">
+      <div id="drawer-head-info">
+        <div id="drawer-title">Notebook</div>
+        <div id="drawer-sub" class="dim small"></div>
+      </div>
+      <button id="drawer-close" class="icon-btn" title="Close (Esc)">✕</button>
+    </div>
+    <div id="drawer-tabs" role="tablist">
+      <button class="drawer-tab active" data-dtab="toc">Contents <span class="drawer-badge" id="db-toc">0</span></button>
+      <button class="drawer-tab" data-dtab="bookmarks">Bookmarks <span class="drawer-badge" id="db-bm">0</span></button>
+      <button class="drawer-tab" data-dtab="notes">Notes <span class="drawer-badge" id="db-notes">0</span></button>
+    </div>
+    <div id="drawer-filters" class="hidden">
+      <input id="drawer-filter-q" type="search" placeholder="Filter highlights & notes…" autocomplete="off" />
+      <div id="drawer-color-pills">
+        <button class="dcp active" data-filter="all">All</button>
+        <button class="dcp dcp-dot" data-filter="yellow" title="Yellow"></button>
+        <button class="dcp dcp-dot" data-filter="green" title="Green"></button>
+        <button class="dcp dcp-dot" data-filter="blue" title="Blue"></button>
+        <button class="dcp dcp-dot" data-filter="pink" title="Pink"></button>
+        <button class="dcp" data-filter="note">Notes</button>
+      </div>
+    </div>
+    <div id="drawer-body"></div>
+    <div id="drawer-foot">
+      <button id="drawer-export-md">Copy notes as Markdown</button>
+    </div>
+  </aside>
+
+  <div id="quick-note-modal" class="hidden">
+    <div id="qn-card">
+      <div id="qn-head">
+        <span id="qn-title">Add Note</span>
+        <span id="qn-loc" class="dim small"></span>
+        <span class="tb-spacer"></span>
+        <button id="qn-close" class="icon-btn" title="Close (Esc)">✕</button>
+      </div>
+      <blockquote id="qn-quote" class="hidden"></blockquote>
+      <div id="qn-colors" class="hidden">
+        <span class="dim small">Highlight:</span>
+        <button class="sp-color active" data-color="yellow" title="Yellow"></button>
+        <button class="sp-color" data-color="green" title="Green"></button>
+        <button class="sp-color" data-color="blue" title="Blue"></button>
+        <button class="sp-color" data-color="pink" title="Pink"></button>
+      </div>
+      <textarea id="qn-input" rows="4" placeholder="Write your note or thought…" spellcheck="false"></textarea>
+      <div id="qn-foot">
+        <button id="qn-cancel">Cancel</button>
+        <button id="qn-save" class="primary-btn">Save Note</button>
+      </div>
+    </div>
   </div>
 
   <div id="ocr-popup" class="hidden">
@@ -216,6 +277,8 @@
         <div class="about-sc-row"><span class="about-sc-desc">Zoom In / Out / 100%</span><span class="about-sc-keys"><kbd>Ctrl++</kbd> <kbd>Ctrl+-</kbd> <kbd>Ctrl+0</kbd></span></div>
         <div class="about-sc-row"><span class="about-sc-desc">Toggle Split view</span><span class="about-sc-keys"><kbd>Ctrl+\</kbd></span></div>
         <div class="about-sc-row"><span class="about-sc-desc">Toggle Book view (2 pages)</span><span class="about-sc-keys"><kbd>Ctrl+Shift+B</kbd></span></div>
+        <div class="about-sc-row"><span class="about-sc-desc">Contents, Bookmarks & Notes</span><span class="about-sc-keys"><kbd>Ctrl+Shift+N</kbd></span></div>
+        <div class="about-sc-row"><span class="about-sc-desc">Bookmark current page</span><span class="about-sc-keys"><kbd>D</kbd></span></div>
         <div class="about-sc-row"><span class="about-sc-desc">Toggle Thumbnails sidebar</span><span class="about-sc-keys"><kbd>Ctrl+B</kbd> / <kbd>F4</kbd></span></div>
         <div class="about-sc-row"><span class="about-sc-desc">Rotate document 90°</span><span class="about-sc-keys"><kbd>Ctrl+Shift+R</kbd></span></div>
         <div class="about-sc-row"><span class="about-sc-desc">Split PDF (Extract pages)</span><span class="about-sc-keys"><kbd>Ctrl+Shift+E</kbd></span></div>

@@ -10,8 +10,10 @@ import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Rect;
+import android.graphics.Typeface;
 import android.graphics.pdf.PdfRenderer;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -29,9 +31,14 @@ import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.util.Base64;
+import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResult;
@@ -44,11 +51,25 @@ import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
+import androidx.window.area.WindowAreaCapability;
+import androidx.window.area.WindowAreaController;
+import androidx.window.area.WindowAreaInfo;
+import androidx.window.area.WindowAreaPresentationSessionCallback;
+import androidx.window.area.WindowAreaSessionPresenter;
+import androidx.window.java.area.WindowAreaControllerCallbackAdapter;
 import androidx.window.java.layout.WindowInfoTrackerCallbackAdapter;
 import androidx.window.layout.DisplayFeature;
 import androidx.window.layout.FoldingFeature;
 import androidx.window.layout.WindowInfoTracker;
 import androidx.window.layout.WindowLayoutInfo;
+
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.NodeList;
+
+import javax.xml.parsers.DocumentBuilderFactory;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -111,6 +132,19 @@ public class EgPdfPlugin extends Plugin {
     private View.OnLayoutChangeListener webViewLayoutListener;
     private static volatile EgPdfPlugin activeInstance;
     private boolean immersiveMode = false;
+    private WindowAreaControllerCallbackAdapter areaAdapter;
+    private final Consumer<List<WindowAreaInfo>> areaConsumer = this::onWindowAreaInfos;
+    private WindowAreaInfo rearArea;
+    private WindowAreaCapability.Status coverPresentStatus = WindowAreaCapability.Status.WINDOW_AREA_STATUS_UNSUPPORTED;
+    private WindowAreaSessionPresenter coverSession;
+    private ImageView coverImageView;
+    private TextView coverTitleView;
+    private TextView coverAuthorView;
+    private LinearLayout coverFallbackBox;
+    private boolean coverDisplayWanted = false;
+    private Bitmap pendingCoverBitmap;
+    private String pendingCoverTitle = "";
+    private String pendingCoverAuthor = "";
 
     @Override
     public void load() {
@@ -194,6 +228,15 @@ public class EgPdfPlugin extends Plugin {
             };
             wv.addOnLayoutChangeListener(webViewLayoutListener);
         }
+        try {
+            if (areaAdapter == null) {
+                areaAdapter = new WindowAreaControllerCallbackAdapter(WindowAreaController.getOrCreate());
+            }
+            areaAdapter.addWindowAreaInfoListListener(
+                ContextCompat.getMainExecutor(getActivity()),
+                areaConsumer
+            );
+        } catch (Throwable ignored) {}
         main.post(() -> emitFoldState(true));
     }
 
@@ -203,6 +246,13 @@ public class EgPdfPlugin extends Plugin {
         try {
             if (windowTracker != null) windowTracker.removeWindowLayoutInfoListener(layoutConsumer);
         } catch (Throwable ignored) {}
+        try {
+            if (areaAdapter != null) areaAdapter.removeWindowAreaInfoListListener(areaConsumer);
+        } catch (Throwable ignored) {}
+        if (coverSession != null) {
+            try { coverSession.close(); } catch (Throwable ignored) {}
+            coverSession = null;
+        }
         View wv = bridge != null ? bridge.getWebView() : null;
         if (wv != null && webViewLayoutListener != null) {
             wv.removeOnLayoutChangeListener(webViewLayoutListener);
@@ -248,8 +298,10 @@ public class EgPdfPlugin extends Plugin {
         ctrl.setAppearanceLightNavigationBars(lightBars);
         if (immersiveMode) {
             ctrl.hide(WindowInsetsCompat.Type.systemBars());
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } else {
             ctrl.show(WindowInsetsCompat.Type.systemBars());
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
         ViewCompat.requestApplyInsets(decor);
         main.postDelayed(() -> emitFoldState(true), 120);
@@ -263,6 +315,213 @@ public class EgPdfPlugin extends Plugin {
             act.runOnUiThread(this::applyImmersive);
         }
         call.resolve();
+    }
+
+    // ------------------------------------------------------------------ front cover screen (WindowAreaController)
+
+    private boolean isCoverSupported() {
+        return rearArea != null
+            && coverPresentStatus != WindowAreaCapability.Status.WINDOW_AREA_STATUS_UNSUPPORTED;
+    }
+
+    private boolean isCoverAvailable() {
+        return rearArea != null && (
+            coverPresentStatus == WindowAreaCapability.Status.WINDOW_AREA_STATUS_AVAILABLE
+            || coverPresentStatus == WindowAreaCapability.Status.WINDOW_AREA_STATUS_ACTIVE
+        );
+    }
+
+    private void onWindowAreaInfos(List<WindowAreaInfo> infos) {
+        WindowAreaInfo found = null;
+        if (infos != null) {
+            for (WindowAreaInfo info : infos) {
+                if (info.getType() == WindowAreaInfo.Type.TYPE_REAR_FACING) {
+                    found = info;
+                    break;
+                }
+            }
+        }
+        rearArea = found;
+        coverPresentStatus = found != null
+            ? found.getCapability(WindowAreaCapability.Operation.OPERATION_PRESENT_ON_AREA).getStatus()
+            : WindowAreaCapability.Status.WINDOW_AREA_STATUS_UNSUPPORTED;
+
+        if (coverDisplayWanted && coverSession == null
+                && coverPresentStatus == WindowAreaCapability.Status.WINDOW_AREA_STATUS_AVAILABLE) {
+            startCoverPresentation();
+        } else if (!isCoverAvailable() && coverSession != null) {
+            try { coverSession.close(); } catch (Throwable ignored) {}
+            coverSession = null;
+        }
+        emitFoldState(false);
+    }
+
+    private void updateCoverViews() {
+        if (coverSession == null || coverImageView == null || coverFallbackBox == null) return;
+        if (pendingCoverBitmap != null && !pendingCoverBitmap.isRecycled()) {
+            coverImageView.setImageBitmap(pendingCoverBitmap);
+            coverImageView.setVisibility(View.VISIBLE);
+            coverFallbackBox.setVisibility(View.GONE);
+        } else {
+            coverImageView.setImageDrawable(null);
+            coverImageView.setVisibility(View.GONE);
+            coverFallbackBox.setVisibility(View.VISIBLE);
+            if (coverTitleView != null) coverTitleView.setText(pendingCoverTitle);
+            if (coverAuthorView != null) {
+                coverAuthorView.setText(pendingCoverAuthor);
+                coverAuthorView.setVisibility(pendingCoverAuthor.isEmpty() ? View.GONE : View.VISIBLE);
+            }
+        }
+    }
+
+    private void startCoverPresentation() {
+        Activity act = getActivity();
+        if (act == null || areaAdapter == null || rearArea == null) return;
+        if (coverSession != null) {
+            updateCoverViews();
+            return;
+        }
+        try {
+            areaAdapter.presentContentOnWindowArea(
+                rearArea.getToken(),
+                act,
+                ContextCompat.getMainExecutor(act),
+                new WindowAreaPresentationSessionCallback() {
+                    @Override
+                    public void onSessionStarted(WindowAreaSessionPresenter presenter) {
+                        coverSession = presenter;
+                        Context ctx = presenter.getContext();
+                        FrameLayout root = new FrameLayout(ctx);
+                        root.setBackgroundColor(Color.BLACK);
+
+                        ImageView img = new ImageView(ctx);
+                        img.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                        img.setLayoutParams(new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT
+                        ));
+
+                        LinearLayout box = new LinearLayout(ctx);
+                        box.setOrientation(LinearLayout.VERTICAL);
+                        box.setGravity(Gravity.CENTER);
+                        int pad = Math.round(28 * ctx.getResources().getDisplayMetrics().density);
+                        box.setPadding(pad, pad, pad, pad);
+                        box.setLayoutParams(new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT
+                        ));
+
+                        TextView tvTitle = new TextView(ctx);
+                        tvTitle.setTextColor(Color.parseColor("#F2F0EA"));
+                        tvTitle.setTextSize(22);
+                        tvTitle.setTypeface(Typeface.SERIF, Typeface.BOLD);
+                        tvTitle.setGravity(Gravity.CENTER);
+
+                        TextView tvAuthor = new TextView(ctx);
+                        tvAuthor.setTextColor(Color.parseColor("#A4A29D"));
+                        tvAuthor.setTextSize(14);
+                        tvAuthor.setTypeface(Typeface.SERIF, Typeface.ITALIC);
+                        tvAuthor.setGravity(Gravity.CENTER);
+                        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        );
+                        alp.topMargin = Math.round(12 * ctx.getResources().getDisplayMetrics().density);
+                        tvAuthor.setLayoutParams(alp);
+
+                        box.addView(tvTitle);
+                        box.addView(tvAuthor);
+                        root.addView(img);
+                        root.addView(box);
+
+                        coverImageView = img;
+                        coverFallbackBox = box;
+                        coverTitleView = tvTitle;
+                        coverAuthorView = tvAuthor;
+                        updateCoverViews();
+                        presenter.setContentView(root);
+
+                        JSObject ev = new JSObject();
+                        ev.put("active", true);
+                        notifyListeners("coverDisplayChanged", ev, true);
+                        emitFoldState(true);
+                    }
+
+                    @Override
+                    public void onSessionEnded(Throwable t) {
+                        coverSession = null;
+                        coverImageView = null;
+                        coverFallbackBox = null;
+                        coverTitleView = null;
+                        coverAuthorView = null;
+                        JSObject ev = new JSObject();
+                        ev.put("active", false);
+                        notifyListeners("coverDisplayChanged", ev, true);
+                        emitFoldState(true);
+                    }
+
+                    @Override
+                    public void onContainerVisibilityChanged(boolean isVisible) {
+                        // no-op
+                    }
+                }
+            );
+        } catch (Throwable ignored) {}
+    }
+
+    @PluginMethod
+    public void setCoverDisplay(PluginCall call) {
+        boolean enabled = call.getBoolean("enabled", false);
+        String b64 = call.getString("imageBase64", null);
+        String title = call.getString("title", "");
+        String author = call.getString("author", "");
+
+        io.execute(() -> {
+            Bitmap decoded = null;
+            if (enabled && b64 != null && !b64.isEmpty()) {
+                try {
+                    byte[] raw = Base64.decode(b64, Base64.DEFAULT);
+                    decoded = BitmapFactory.decodeByteArray(raw, 0, raw.length);
+                } catch (Throwable ignored) {}
+            }
+            final Bitmap finalBmp = decoded;
+            Activity act = getActivity();
+            if (act == null) {
+                call.resolve(new JSObject());
+                return;
+            }
+            act.runOnUiThread(() -> {
+                coverDisplayWanted = enabled;
+                if (finalBmp != null) {
+                    if (pendingCoverBitmap != null && pendingCoverBitmap != finalBmp && !pendingCoverBitmap.isRecycled()) {
+                        pendingCoverBitmap.recycle();
+                    }
+                    pendingCoverBitmap = finalBmp;
+                } else if (!enabled && pendingCoverBitmap != null) {
+                    if (!pendingCoverBitmap.isRecycled()) pendingCoverBitmap.recycle();
+                    pendingCoverBitmap = null;
+                }
+                pendingCoverTitle = title != null ? title : "";
+                pendingCoverAuthor = author != null ? author : "";
+
+                if (!enabled) {
+                    if (coverSession != null) {
+                        try { coverSession.close(); } catch (Throwable ignored) {}
+                        coverSession = null;
+                    }
+                } else if (coverSession != null) {
+                    updateCoverViews();
+                } else if (coverPresentStatus == WindowAreaCapability.Status.WINDOW_AREA_STATUS_AVAILABLE) {
+                    startCoverPresentation();
+                }
+
+                JSObject res = new JSObject();
+                res.put("active", coverSession != null);
+                res.put("supported", isCoverSupported());
+                res.put("available", isCoverAvailable());
+                call.resolve(res);
+            });
+        });
     }
 
     private void onWindowLayoutInfo(WindowLayoutInfo info) {
@@ -325,6 +584,9 @@ public class EgPdfPlugin extends Plugin {
         res.put("smallestScreenWidthDp", smallestScreenWidthDp);
         res.put("isUnfolded", isUnfolded);
         res.put("posture", posture);
+        res.put("coverDisplaySupported", isCoverSupported());
+        res.put("coverDisplayAvailable", isCoverAvailable());
+        res.put("coverDisplayActive", coverSession != null);
 
         if (fold != null && wv != null && wv.getWidth() > 0 && wv.getHeight() > 0) {
             Rect b = fold.getBounds();
@@ -421,7 +683,7 @@ public class EgPdfPlugin extends Plugin {
         if (last == null || last.isEmpty()) last = "document.pdf";
         last = last.substring(last.lastIndexOf('/') + 1);
         String lower = last.toLowerCase();
-        return lower.endsWith(".pdf") || lower.endsWith(".udf") ? last : last + ".pdf";
+        return lower.endsWith(".pdf") || lower.endsWith(".udf") || lower.endsWith(".epub") ? last : last + ".pdf";
     }
 
     // Map a URI onto a readable+writable file path, when we have storage access.
@@ -496,10 +758,13 @@ public class EgPdfPlugin extends Plugin {
                     MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.SIZE,
                     MediaStore.MediaColumns.DATE_ADDED, MediaStore.MediaColumns.DATE_MODIFIED,
                 };
-                // PDFs, plus UYAP documents (.udf — no registered MIME type)
-                String sel = MediaStore.MediaColumns.MIME_TYPE + "=? OR " + MediaStore.MediaColumns.DATA + " LIKE ? OR "
+                // PDFs, EPUB books, and UYAP documents (.udf)
+                String sel = MediaStore.MediaColumns.MIME_TYPE + "=? OR "
+                    + MediaStore.MediaColumns.MIME_TYPE + "=? OR "
+                    + MediaStore.MediaColumns.DATA + " LIKE ? OR "
+                    + MediaStore.MediaColumns.DATA + " LIKE ? OR "
                     + MediaStore.MediaColumns.DATA + " LIKE ?";
-                String[] args = { "application/pdf", "%.pdf", "%.udf" };
+                String[] args = { "application/pdf", "application/epub+zip", "%.pdf", "%.epub", "%.udf" };
                 try (Cursor c = getContext().getContentResolver().query(
                         MediaStore.Files.getContentUri("external"), proj, sel, args,
                         MediaStore.MediaColumns.DATE_ADDED + " DESC")) {
@@ -541,6 +806,11 @@ public class EgPdfPlugin extends Plugin {
                 byte[] jpg;
                 if (cached.isFile()) {
                     jpg = readAll(new FileInputStream(cached));
+                } else if (path.toLowerCase().endsWith(".epub")) {
+                    jpg = extractEpubCoverJpeg(f, width);
+                    if (jpg != null) {
+                        try (FileOutputStream fos = new FileOutputStream(cached)) { fos.write(jpg); }
+                    }
                 } else {
                     try (ParcelFileDescriptor pfd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
                          PdfRenderer r = new PdfRenderer(pfd);
@@ -556,7 +826,7 @@ public class EgPdfPlugin extends Plugin {
                     }
                     try (FileOutputStream fos = new FileOutputStream(cached)) { fos.write(jpg); }
                 }
-                res.put("data", Base64.encodeToString(jpg, Base64.NO_WRAP));
+                if (jpg != null) res.put("data", Base64.encodeToString(jpg, Base64.NO_WRAP));
             } catch (Throwable ignored) {
                 // encrypted / broken / huge: the list keeps its generic icon
             }
@@ -566,13 +836,91 @@ public class EgPdfPlugin extends Plugin {
 
     // ------------------------------------------------------------------ pickers
 
+    private byte[] extractEpubCoverJpeg(File epubFile, int width) {
+        try (ZipFile zip = new ZipFile(epubFile)) {
+            ZipEntry cont = zip.getEntry("META-INF/container.xml");
+            if (cont == null) return null;
+            DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+            dbf.setNamespaceAware(true);
+            Document cdoc = dbf.newDocumentBuilder().parse(zip.getInputStream(cont));
+            NodeList roots = cdoc.getElementsByTagName("*");
+            String opfPath = null;
+            for (int i = 0; i < roots.getLength(); i++) {
+                Element el = (Element) roots.item(i);
+                if ("rootfile".equalsIgnoreCase(el.getLocalName() != null ? el.getLocalName() : el.getTagName())) {
+                    opfPath = el.getAttribute("full-path");
+                    if (opfPath != null && !opfPath.isEmpty()) break;
+                }
+            }
+            if (opfPath == null || opfPath.isEmpty()) return null;
+            ZipEntry opfEntry = zip.getEntry(opfPath);
+            if (opfEntry == null) return null;
+            String opfDir = opfPath.contains("/") ? opfPath.substring(0, opfPath.lastIndexOf('/')) : "";
+            Document opf = dbf.newDocumentBuilder().parse(zip.getInputStream(opfEntry));
+
+            String coverId = null;
+            NodeList metas = opf.getElementsByTagName("*");
+            for (int i = 0; i < metas.getLength(); i++) {
+                Element el = (Element) metas.item(i);
+                String name = el.getLocalName() != null ? el.getLocalName() : el.getTagName();
+                if ("meta".equalsIgnoreCase(name) && "cover".equalsIgnoreCase(el.getAttribute("name"))) {
+                    coverId = el.getAttribute("content");
+                    break;
+                }
+            }
+
+            String coverHref = null;
+            String fallbackHref = null;
+            NodeList items = opf.getElementsByTagName("*");
+            for (int i = 0; i < items.getLength(); i++) {
+                Element el = (Element) items.item(i);
+                String name = el.getLocalName() != null ? el.getLocalName() : el.getTagName();
+                if (!"item".equalsIgnoreCase(name)) continue;
+                String id = el.getAttribute("id");
+                String href = el.getAttribute("href");
+                String mt = el.getAttribute("media-type");
+                String props = el.getAttribute("properties");
+                if (props != null && props.contains("cover-image") && mt != null && mt.startsWith("image/")) {
+                    coverHref = href;
+                    break;
+                }
+                if (coverId != null && coverId.equals(id) && mt != null && mt.startsWith("image/")) {
+                    coverHref = href;
+                } else if (fallbackHref == null && mt != null && mt.startsWith("image/")
+                        && ((id != null && id.toLowerCase().contains("cover")) || (href != null && href.toLowerCase().contains("cover")))) {
+                    fallbackHref = href;
+                }
+            }
+            String chosen = coverHref != null ? coverHref : fallbackHref;
+            if (chosen == null) return null;
+            String fullPath = opfDir.isEmpty() ? chosen : opfDir + "/" + chosen;
+            fullPath = new java.net.URI(fullPath).normalize().getPath().replaceAll("^/+", "");
+            ZipEntry imgEntry = zip.getEntry(fullPath);
+            if (imgEntry == null) return null;
+            Bitmap bmp;
+            try (InputStream is = zip.getInputStream(imgEntry)) {
+                bmp = BitmapFactory.decodeStream(is);
+            }
+            if (bmp == null) return null;
+            int h = Math.max(1, Math.round(width * (float) bmp.getHeight() / Math.max(1, bmp.getWidth())));
+            Bitmap scaled = Bitmap.createScaledBitmap(bmp, width, Math.min(h, width * 3), true);
+            if (scaled != bmp) bmp.recycle();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            scaled.compress(Bitmap.CompressFormat.JPEG, 82, bos);
+            scaled.recycle();
+            return bos.toByteArray();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     @PluginMethod
     public void openDocuments(PluginCall call) {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         // .udf files have no MIME type of their own; they show up as binary/zip
         i.setType("*/*");
-        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "application/pdf", "application/octet-stream", "application/zip" });
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "application/pdf", "application/epub+zip", "application/octet-stream", "application/zip" });
         i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         startActivityForResult(call, i, "openDocumentsResult");
     }

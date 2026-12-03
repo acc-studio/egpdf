@@ -61,6 +61,9 @@ function viewportFallback(width, height) {
     hingeRect,
     width,
     height,
+    coverDisplaySupported: false,
+    coverDisplayAvailable: false,
+    coverDisplayActive: false,
   };
 }
 
@@ -99,6 +102,9 @@ export function initFoldable({ nativePlugin = null, onChange = null } = {}) {
       hingeRect,
       width,
       height,
+      coverDisplaySupported: !!nativeData.coverDisplaySupported,
+      coverDisplayAvailable: !!nativeData.coverDisplayAvailable,
+      coverDisplayActive: !!nativeData.coverDisplayActive,
     };
   }
 
@@ -161,6 +167,8 @@ export function initFoldable({ nativePlugin = null, onChange = null } = {}) {
       || prev.isSeparating !== next.isSeparating
       || prev.width !== next.width
       || prev.height !== next.height
+      || prev.coverDisplayAvailable !== next.coverDisplayAvailable
+      || prev.coverDisplayActive !== next.coverDisplayActive
       || !sameHinge(prev.hingeRect, next.hingeRect);
 
     state = next;

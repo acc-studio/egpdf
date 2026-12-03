@@ -622,6 +622,70 @@ export async function maybeRunAutotest(ctx) {
       restoredPage: bookTab.view.currentPageNum,
     };
 
+    // 16) EPUB reader + dog-ear bookmark + colored highlight/note + selection popup non-overlap + journal drawer
+    localStorage.removeItem('egpdf.journal.v1');
+    await ctx.openPaths([out('sample.epub')]);
+    await sleep(350);
+    const epubTab = ctx.getActive();
+    await waitFor(() => epubTab?.view?.holders[0]?._rendered, 'epub p1');
+    ctx.setViewMode('book');
+    await waitFor(() => epubTab.view.holders[0]?._rendered && epubTab.view.holders[1]?._rendered, 'epub spread 0');
+    await sleep(250);
+
+    const epubText2 = (await (await epubTab.pdf.getPage(2)).getTextContent()).items.map((i) => i.str).join(' ');
+    const dogEarBtn = epubTab.view.el.querySelector('.book-dogear');
+    dogEarBtn?.click();
+    await sleep(120);
+    const dogEarBookmarked = !!dogEarBtn?.classList.contains('bookmarked');
+
+    // Select a span on page 2 -> verify selection popup never overlaps the selected text
+    const epubTl2 = epubTab.view.holders[1].querySelector('.textLayer');
+    const epubSpans = [...(epubTl2?.querySelectorAll('span') || [])].filter((s) => s.textContent.trim().length > 6);
+    let popupNonOverlapping = false;
+    let hlAdded = false;
+    if (epubSpans.length) {
+      const targetSpan = epubSpans[0];
+      const range = document.createRange();
+      range.selectNodeContents(targetSpan);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      ctx.updateSelectionPopup();
+      await sleep(80);
+      const popRect = document.getElementById('selection-popup').getBoundingClientRect();
+      const spanRect = targetSpan.getBoundingClientRect();
+      popupNonOverlapping = popRect.width > 0 && (popRect.bottom <= spanRect.top + 1 || popRect.top >= spanRect.bottom - 1);
+      const hlRes = ctx.highlightSelectionWithColor(epubTab, 'green', 'Key Turkish phrase');
+      hlAdded = !!hlRes?.count;
+    }
+
+    await sleep(200);
+    await window.native.testCapture(out('t16-epub-book.png'));
+
+    ctx.toggleDrawer(true, 'notes');
+    await sleep(150);
+    const drawerVisibleAfterOpen = !document.getElementById('reader-drawer').classList.contains('hidden');
+    const drawerCards = document.querySelectorAll('#reader-drawer .drawer-item').length;
+    const md = ctx.exportMarkdown();
+    ctx.toggleDrawer(false);
+
+    const rec = ctx.getJournalRecord(epubTab);
+    results.epub = {
+      isEpub: !!epubTab.isEpub,
+      filePathNull: epubTab.filePath === null,
+      pages: epubTab.pdf.numPages,
+      chapters: epubTab.chapters?.length || 0,
+      hasCoverImage: !!epubTab.coverImage?.base64,
+      turkishText: epubText2.includes('Şişli') && epubText2.includes('ığüşöç'),
+      dogEarBookmarked,
+      bookmarkCount: rec?.bookmarks?.length || 0,
+      popupNonOverlapping,
+      hlAdded,
+      drawerVisibleAfterOpen,
+      drawerCards,
+      mdHasNote: md.includes('Key Turkish phrase') && md.includes('Bookmarks'),
+    };
+
     results.ok = true;
   } catch (e) {
     results.ok = false;

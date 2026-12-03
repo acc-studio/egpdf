@@ -182,7 +182,7 @@ let mainWindow = null;
 let pendingPaths = [];
 
 function collectPdfArgs(argv) {
-  return argv.filter((a) => /\.(pdf|udf)$/i.test(a) && fs.existsSync(a));
+  return argv.filter((a) => /\.(pdf|udf|epub)$/i.test(a) && fs.existsSync(a));
 }
 
 // Hidden self-test mode (--autotest=<dir> / --autoshot=<png>). Skips the
@@ -329,10 +329,11 @@ app.on('open-file', (e, p) => {
 
 ipcMain.handle('dialog:open-pdfs', async () => {
   const res = await dialog.showOpenDialog(mainWindow, {
-    title: 'Open PDF',
+    title: 'Open Document or Book',
     filters: [
-      { name: 'PDF and UYAP documents', extensions: ['pdf', 'udf'] },
+      { name: 'PDF, EPUB and UYAP documents', extensions: ['pdf', 'epub', 'udf'] },
       { name: 'PDF documents', extensions: ['pdf'] },
+      { name: 'EPUB books', extensions: ['epub'] },
       { name: 'UYAP documents', extensions: ['udf'] },
     ],
     properties: ['openFile', 'multiSelections'],

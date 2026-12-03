@@ -181,6 +181,14 @@ const checks = [
     r.book?.coverFirstNull === true && r.book?.coverSideBySide === true],
   ['book: switches back to scroll mode preserving page',
     r.book?.restoredMode === 'scroll' && r.book?.restoredPage === 2],
+  ['epub: EPUB opens as local book with cover, TOC & Turkish text',
+    r.epub?.isEpub === true && r.epub?.filePathNull === true && r.epub?.pages >= 3 && r.epub?.chapters >= 2 && r.epub?.hasCoverImage === true && r.epub?.turkishText === true],
+  ['epub: dog-ear corner click bookmarks spread in journal',
+    r.epub?.dogEarBookmarked === true && r.epub?.bookmarkCount === 1],
+  ['epub: selection popup avoids overlapping selected text',
+    r.epub?.popupNonOverlapping === true],
+  ['epub: colored highlight + note saved to journal & Markdown export',
+    r.epub?.hlAdded === true && r.epub?.drawerVisibleAfterOpen === true && r.epub?.drawerCards >= 1 && r.epub?.mdHasNote === true],
 ];
 
 console.log('');

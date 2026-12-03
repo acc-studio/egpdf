@@ -1,9 +1,10 @@
 import { applyIcons } from './icons.js';
-import { DocView, loadPdf } from './viewer.js';
+import { DocView, loadPdf, extractPdfOutline } from './viewer.js';
 import {
   editState, setTool, onEditsChanged, onToolChanged, onOcrArea,
   undoLast, deleteSelected, clearSelection, applyTextSize, applyFontFamily,
-  addSelectionRects, editTextFromSelection, commitActiveTextEdits,
+  addSelectionRects, addSelectionHighlight, editTextFromSelection, commitActiveTextEdits,
+  createNoteAt, removeEditsByJournalId, recolorEditsByJournalId, getNoteAuthor,
 } from './edits.js';
 import { ocrArea } from './ocrbox.js';
 import { openPrintPreview, isPrintPreviewOpen } from './print.js';
@@ -17,6 +18,12 @@ import { Combine } from './combine.js';
 import { SplitPdf, parsePageRange } from './split.js';
 import { initUpdates } from './update.js';
 import { isUdf, udfToPdf } from './udf.js';
+import { isEpub, epubToPdf } from './epub.js';
+import {
+  docKey, getRecord, saveProgress, isBookmarked, toggleBookmark,
+  addHighlight, updateHighlight, removeHighlight,
+  addNote, updateNote, removeNote, exportMarkdown,
+} from './journal.js';
 
 const $ = (id) => document.getElementById(id);
 const native = window.native;
@@ -45,6 +52,45 @@ const TOOL_HINTS = {
 
 // ---------------------------------------------------------------- views & panes
 
+function chapterForPage(tab, pageNum) {
+  if (!tab?.chapters?.length) return '';
+  let cur = '';
+  for (const c of tab.chapters) {
+    if (c.page <= pageNum) cur = c.title;
+    else break;
+  }
+  return cur;
+}
+
+function isSpreadBookmarked(tab) {
+  if (!tab?.docKey || !tab?.view) return false;
+  if (tab.view.isBookMode()) {
+    const sp = tab.view.spreads[tab.view.currentSpreadIndex];
+    if (sp) return (!!sp[0] && isBookmarked(tab.docKey, sp[0])) || (!!sp[1] && isBookmarked(tab.docKey, sp[1]));
+  }
+  return isBookmarked(tab.docKey, tab.view.currentPageNum);
+}
+
+function syncDogEar(tab) {
+  if (!tab?.view) return;
+  tab.view.setBookmarked(isSpreadBookmarked(tab));
+}
+
+function handleToggleBookmark(tab, page = null) {
+  if (!tab?.docKey) return false;
+  const target = page || tab.view.getBookmarkTargetPage() || tab.view.currentPageNum;
+  const res = toggleBookmark(tab.docKey, target, chapterForPage(tab, target), {
+    title: tab.bookMeta?.title || tab.title,
+    author: tab.bookMeta?.author || '',
+    numPages: tab.pdf.numPages,
+  });
+  syncDogEar(tab);
+  setStatus(res.bookmarked ? `Bookmarked page ${target}` : `Bookmark removed (page ${target})`);
+  if (drawerVisible && tab === active) renderDrawer();
+  for (const cb of spreadListeners) cb(tab);
+  return res.bookmarked;
+}
+
 function makeView(tab, rootEl, extraOpts = {}) {
   return new DocView({
     tab,
@@ -52,19 +98,31 @@ function makeView(tab, rootEl, extraOpts = {}) {
     viewMode: extraOpts.viewMode || 'scroll',
     coverPage: !!extraOpts.coverPage,
     onCurrentPage: (n) => {
+      if (tab.docKey && !window.testMode) {
+        saveProgress(tab.docKey, {
+          title: tab.bookMeta?.title || tab.title,
+          author: tab.bookMeta?.author || '',
+          page: n,
+          numPages: tab.pdf.numPages,
+        });
+      }
       if (tab === active) {
         $('page-input').value = n;
         if (sidebarVisible) organizer.setCurrent(n);
+        if (drawerVisible) renderDrawer();
       }
+      syncDogEar(tab);
     },
     onPageRendered: (n, holder) => { if (tab === active) search.onPageRendered(n, holder); },
     onZoom: () => { if (tab === active) updateZoomLabel(); },
     onScroll: () => updatePageNav(),
     onSpreadChange: () => {
       if (tab === active) updateBookBtn();
+      syncDogEar(tab);
       updatePageNav();
       for (const cb of spreadListeners) cb(tab);
     },
+    onToggleBookmark: (targetPage) => handleToggleBookmark(tab, targetPage),
   });
 }
 
@@ -151,6 +209,7 @@ function setViewMode(mode, opts = {}) {
   updateBookBtn();
   updateZoomLabel();
   updatePageNav();
+  syncDogEar(active);
 }
 
 function toggleBookMode(force = null) {
@@ -173,7 +232,9 @@ function updateChrome() {
   }
   updateZoomLabel();
   updateBookBtn();
+  syncDogEar(active);
   if (sidebarVisible && organizer.tab !== active) organizer.show(active);
+  if (drawerVisible) renderDrawer();
 }
 
 function toggleSplit(forceState = null) {
@@ -215,16 +276,100 @@ function refitAll() {
 // ---------------------------------------------------------------- tabs
 
 function isDirty(tab) {
-  return tab.formsDirty || tab.edits.length > 0 || tab.structDirty;
+  return tab.formsDirty || tab.edits.some((e) => !e._fromJournal) || tab.structDirty;
+}
+
+function getEpubPrefs() {
+  try {
+    const p = JSON.parse(localStorage.getItem('egpdf.epubPrefs') || '{}');
+    return {
+      fontFamily: p.fontFamily === 'sans' ? 'sans' : 'serif',
+      fontSize: Math.min(18, Math.max(9.5, Number(p.fontSize) || 11.5)),
+    };
+  } catch {
+    return { fontFamily: 'serif', fontSize: 11.5 };
+  }
+}
+
+function hydrateJournalEdits(tab) {
+  if (!tab?.docKey) return;
+  const rec = getRecord(tab.docKey);
+  if (!rec) return;
+  const existingIds = new Set(tab.edits.map((e) => e.journalId).filter(Boolean));
+  let added = 0;
+  for (const h of rec.highlights || []) {
+    if (existingIds.has(h.id)) continue;
+    for (const r of h.rects || []) {
+      const page = r.page || h.page;
+      if (page < 1 || page > tab.pdf.numPages) continue;
+      tab.edits.push({
+        id: 500000 + Math.floor(Math.random() * 400000),
+        kind: 'highlight',
+        page,
+        x: r.x,
+        y: r.y,
+        w: r.w,
+        h: r.h,
+        color: h.color || 'yellow',
+        quote: h.quote || '',
+        note: h.note || '',
+        journalId: h.id,
+        date: new Date(h.createdAt || Date.now()).toISOString(),
+        _fromJournal: true,
+      });
+      added++;
+    }
+  }
+  for (const n of rec.notes || []) {
+    if (existingIds.has(n.id)) continue;
+    if (n.page < 1 || n.page > tab.pdf.numPages) continue;
+    tab.edits.push({
+      id: 500000 + Math.floor(Math.random() * 400000),
+      kind: 'note',
+      page: n.page,
+      x: n.x ?? 60,
+      yTop: n.yTop ?? 560,
+      text: n.text || '',
+      quote: n.quote || '',
+      author: n.author || getNoteAuthor(),
+      date: new Date(n.createdAt || Date.now()).toISOString(),
+      journalId: n.id,
+      _fromJournal: true,
+    });
+    added++;
+  }
+  if (added) {
+    for (const h of tab.view.holders) {
+      if (h._rendered) tab.view.refreshEditLayer(+h.dataset.page);
+    }
+  }
 }
 
 async function openBytes(bytes, name, filePath = null) {
   let data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  // UYAP documents (.udf) are laid out into a PDF on open. The tab has no
-  // file path, so Save asks where to put the PDF — the .udf is never overwritten.
+  // EPUB books (.epub) and UYAP documents (.udf) are laid out into a PDF on
+  // open; filePath is cleared so Save writes a new PDF rather than overwriting.
   let sourcePath = filePath;
   let fromUdf = false;
-  if (isUdf(data)) {
+  let fromEpub = false;
+  let epubBytes = null;
+  let epubRes = null;
+
+  if (isEpub(data)) {
+    try {
+      setStatus(`Opening EPUB book ${name}…`);
+      epubBytes = data;
+      epubRes = await epubToPdf(data, (file) => native.bundledFont(file), getEpubPrefs());
+      data = epubRes.bytes;
+    } catch (e) {
+      console.error(e);
+      setStatus(`Could not read ${name}: ${e.message || e}`, true);
+      return;
+    }
+    name = epubRes.meta?.title ? `${epubRes.meta.title}.pdf` : name.replace(/\.epub$/i, '') + '.pdf';
+    filePath = null;
+    fromEpub = true;
+  } else if (isUdf(data)) {
     try {
       setStatus(`Reading UYAP document ${name}…`);
       data = await udfToPdf(data, (file) => native.bundledFont(file));
@@ -248,7 +393,13 @@ async function openBytes(bytes, name, filePath = null) {
     id: tabSeq++,
     title: name,
     filePath,
-    sourcePath, // where it was opened from (differs from filePath for a .udf)
+    sourcePath, // where it was opened from (differs from filePath for .udf/.epub)
+    isEpub: fromEpub,
+    epubBytes,
+    bookMeta: epubRes?.meta || { title: name.replace(/\.(pdf|epub|udf)$/i, ''), author: '' },
+    chapters: epubRes?.chapters || [],
+    coverImage: epubRes?.coverImage || null,
+    docKey: docKey(sourcePath || filePath, name, pdf.numPages),
     origBytes: data,
     pdf,
     edits: [],
@@ -262,9 +413,51 @@ async function openBytes(bytes, name, filePath = null) {
   hookStorage(tab);
   tab.view = makeView(tab, paneEls[focusedPane]);
   await tab.view.init();
+  hydrateJournalEdits(tab);
   tabs.push(tab);
   activateTab(tab);
+
+  if (!fromEpub) {
+    extractPdfOutline(pdf).then((outline) => {
+      if (outline.length) {
+        tab.chapters = outline;
+        if (drawerVisible && tab === active) renderDrawer();
+      }
+    });
+  }
+
+  const savedRec = getRecord(tab.docKey);
+  if (!window.testMode && savedRec?.lastPage > 1 && savedRec.lastPage <= pdf.numPages) {
+    tab.view.scrollToPage(savedRec.lastPage);
+  }
+  syncDogEar(tab);
+
   if (fromUdf) setStatus(`${name.replace(/\.pdf$/i, '.udf')}: UYAP document, shown as PDF. Save creates a PDF copy.`);
+  else if (fromEpub) setStatus(`${epubRes.meta?.title || name} · ${pdf.numPages} pages`);
+}
+
+async function reformatEpub(tab, nextPrefs) {
+  if (!tab?.isEpub || !tab.epubBytes) return;
+  const prefs = { ...getEpubPrefs(), ...nextPrefs };
+  try { localStorage.setItem('egpdf.epubPrefs', JSON.stringify(prefs)); } catch {}
+  setStatus('Reflowing book…');
+  const ratio = tab.pdf.numPages > 1 ? (tab.view.currentPageNum - 1) / (tab.pdf.numPages - 1) : 0;
+  try {
+    const res = await epubToPdf(tab.epubBytes, (file) => native.bundledFont(file), prefs);
+    tab.chapters = res.chapters;
+    tab.coverImage = res.coverImage;
+    tab.bookMeta = res.meta;
+    await reloadTab(tab, res.bytes, { edits: [], resetHistory: true });
+    hydrateJournalEdits(tab);
+    const targetPage = Math.max(1, Math.min(tab.pdf.numPages, Math.round(ratio * (tab.pdf.numPages - 1)) + 1));
+    tab.view.scrollToPage(targetPage);
+    syncDogEar(tab);
+    if (drawerVisible && tab === active) renderDrawer();
+    setStatus('');
+  } catch (e) {
+    console.error(e);
+    setStatus(`Reflow failed: ${e.message || e}`, true);
+  }
 }
 
 function hookStorage(tab) {
@@ -683,6 +876,7 @@ async function printActive() {
 // ---------------------------------------------------------------- selection popup
 
 let popupTab = null;
+let selectionSuppressed = false;
 
 function findTabForNode(node) {
   const el = node?.nodeType === 3 ? node.parentElement : node;
@@ -696,7 +890,16 @@ function hideSelectionPopup() {
   popupTab = null;
 }
 
+function setSelectionSuppressed(on) {
+  selectionSuppressed = !!on;
+  if (selectionSuppressed) hideSelectionPopup();
+}
+
 function updateSelectionPopup() {
+  if (selectionSuppressed) {
+    hideSelectionPopup();
+    return;
+  }
   const sel = window.getSelection();
   const popup = $('selection-popup');
   if (!sel || sel.isCollapsed || !sel.rangeCount || editState.tool !== 'select') {
@@ -707,29 +910,93 @@ function updateSelectionPopup() {
   if (!anchorEl?.closest?.('.textLayer')) { hideSelectionPopup(); return; }
   const tab = findTabForNode(sel.anchorNode);
   if (!tab) { hideSelectionPopup(); return; }
-  const rects = sel.getRangeAt(sel.rangeCount - 1).getClientRects();
-  if (!rects.length) { hideSelectionPopup(); return; }
-  const last = rects[rects.length - 1];
+
+  // Compute the full bounding union of all selected lines so the popup never
+  // covers the selected passage, teardrop handles, or Android magnifier loupe.
+  let minTop = Infinity, maxBottom = -Infinity, minLeft = Infinity, maxRight = -Infinity;
+  for (let i = 0; i < sel.rangeCount; i++) {
+    for (const r of sel.getRangeAt(i).getClientRects()) {
+      if (r.width < 1 || r.height < 1) continue;
+      if (r.top < minTop) minTop = r.top;
+      if (r.bottom > maxBottom) maxBottom = r.bottom;
+      if (r.left < minLeft) minLeft = r.left;
+      if (r.right > maxRight) maxRight = r.right;
+    }
+  }
+  if (!Number.isFinite(minTop)) { hideSelectionPopup(); return; }
+
   popupTab = tab;
   popup.classList.remove('hidden');
   const w = popup.offsetWidth, h = popup.offsetHeight;
-  let top = last.top - h - 8;
-  if (top < 96) top = last.bottom + 8;
-  popup.style.top = Math.min(window.innerHeight - h - 8, Math.max(96, top)) + 'px';
-  popup.style.left = Math.min(window.innerWidth - w - 8, Math.max(8, last.right - w / 2)) + 'px';
+  const isMobile = document.documentElement.classList.contains('mobile');
+  const minSafeTop = isMobile ? 56 : 92;
+  const clearanceAbove = isMobile ? 24 : 10;
+  const clearanceBelow = isMobile ? 42 : 10;
+
+  let top = minTop - h - clearanceAbove;
+  if (top < minSafeTop) {
+    const below = maxBottom + clearanceBelow;
+    top = below + h + 8 <= window.innerHeight ? below : Math.max(8, minSafeTop);
+  }
+  const cx = (minLeft + maxRight) / 2;
+  popup.style.top = Math.min(window.innerHeight - h - 8, Math.max(8, top)) + 'px';
+  popup.style.left = Math.min(window.innerWidth - w - 8, Math.max(8, cx - w / 2)) + 'px';
 }
 
-document.addEventListener('pointerup', () => setTimeout(updateSelectionPopup, 10));
+document.addEventListener('pointerup', () => {
+  if (!document.documentElement.classList.contains('mobile')) {
+    setTimeout(updateSelectionPopup, 10);
+  }
+});
 document.addEventListener('selectionchange', () => {
   if (window.getSelection()?.isCollapsed) hideSelectionPopup();
 });
 document.addEventListener('scroll', hideSelectionPopup, true);
 
+function highlightSelectionWithColor(tab, color = 'yellow', noteText = '') {
+  if (!tab) return null;
+  const journalId = `hl_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const res = addSelectionHighlight(tab, { kind: 'highlight', color, journalId, note: noteText });
+  if (!res.count) return null;
+  const entry = addHighlight(tab.docKey, {
+    id: journalId,
+    page: res.page,
+    color,
+    quote: res.quote,
+    note: noteText,
+    rects: res.rects,
+    chapter: chapterForPage(tab, res.page),
+  }, {
+    title: tab.bookMeta?.title || tab.title,
+    author: tab.bookMeta?.author || '',
+    numPages: tab.pdf.numPages,
+  });
+  if (drawerVisible && tab === active) renderDrawer();
+  return { ...res, entry };
+}
+
 // keep the selection alive when clicking popup buttons
 $('selection-popup').addEventListener('pointerdown', (e) => e.preventDefault());
-$('selection-popup').querySelector('.sp-highlight').addEventListener('click', () => {
-  if (popupTab) addSelectionRects(popupTab, 'highlight');
+$('selection-popup').querySelectorAll('.sp-color').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    if (popupTab) highlightSelectionWithColor(popupTab, btn.dataset.color || 'yellow');
+    hideSelectionPopup();
+  });
+});
+$('selection-popup').querySelector('.sp-note').addEventListener('click', () => {
+  const tab = popupTab;
+  if (!tab) return;
+  const res = highlightSelectionWithColor(tab, 'yellow');
   hideSelectionPopup();
+  if (res) {
+    openQuickNote({
+      tab,
+      page: res.page,
+      quote: res.quote,
+      highlightId: res.entry?.id,
+      color: 'yellow',
+    });
+  }
 });
 $('selection-popup').querySelector('.sp-redact').addEventListener('click', () => {
   if (popupTab) addSelectionRects(popupTab, 'redact');
@@ -738,6 +1005,302 @@ $('selection-popup').querySelector('.sp-redact').addEventListener('click', () =>
 $('selection-popup').querySelector('.sp-edittext').addEventListener('click', () => {
   if (popupTab) editTextFromSelection(popupTab);
   hideSelectionPopup();
+});
+
+// ---------------------------------------------------------------- reader drawer & quick note
+
+let drawerVisible = false;
+let drawerTab = 'toc'; // 'toc' | 'bookmarks' | 'notes'
+let drawerColorFilter = 'all';
+
+function toggleDrawer(force = null, initialTab = null) {
+  if (initialTab) drawerTab = initialTab;
+  drawerVisible = force !== null ? !!force : !drawerVisible;
+  $('reader-drawer').classList.toggle('hidden', !drawerVisible);
+  $('btn-journal')?.classList.toggle('active', drawerVisible);
+  if (drawerVisible) renderDrawer();
+}
+
+function renderDrawer() {
+  const tab = active;
+  const body = $('drawer-body');
+  if (!tab) {
+    $('drawer-title').textContent = 'Notebook';
+    $('drawer-sub').textContent = '';
+    body.replaceChildren();
+    return;
+  }
+  const rec = getRecord(tab.docKey) || { bookmarks: [], highlights: [], notes: [] };
+  const chapters = tab.chapters || [];
+  const curPage = tab.view.currentPageNum;
+  const pct = Math.round((curPage / Math.max(1, tab.pdf.numPages)) * 100);
+  $('drawer-title').textContent = tab.bookMeta?.title || tab.title.replace(/\.(pdf|epub|udf)$/i, '');
+  $('drawer-sub').textContent = `${tab.bookMeta?.author ? tab.bookMeta.author + ' · ' : ''}Page ${curPage} of ${tab.pdf.numPages} (${pct}%)`;
+  $('db-toc').textContent = chapters.length;
+  $('db-bm').textContent = rec.bookmarks?.length || 0;
+  $('db-notes').textContent = (rec.highlights?.length || 0) + (rec.notes?.length || 0);
+
+  document.querySelectorAll('.drawer-tab').forEach((b) =>
+    b.classList.toggle('active', b.dataset.dtab === drawerTab));
+  $('drawer-filters').classList.toggle('hidden', drawerTab !== 'notes');
+  body.replaceChildren();
+
+  if (drawerTab === 'toc') {
+    if (!chapters.length) {
+      body.innerHTML = '<div class="drawer-empty">No chapter outline found in this document.</div>';
+      return;
+    }
+    let activeIdx = -1;
+    chapters.forEach((c, idx) => { if (c.page <= curPage) activeIdx = idx; });
+    chapters.forEach((c, idx) => {
+      const btn = document.createElement('button');
+      btn.className = 'drawer-toc-row' + (idx === activeIdx ? ' current' : '');
+      btn.style.paddingLeft = `${10 + (c.level || 0) * 14}px`;
+      btn.innerHTML = '<span class="drawer-toc-title"></span><span class="drawer-toc-page"></span>';
+      btn.querySelector('.drawer-toc-title').textContent = c.title;
+      btn.querySelector('.drawer-toc-page').textContent = `p. ${c.page}`;
+      btn.addEventListener('click', () => {
+        tab.view.scrollToPage(c.page);
+        if (document.documentElement.classList.contains('mobile')) toggleDrawer(false);
+        else renderDrawer();
+      });
+      body.appendChild(btn);
+    });
+    return;
+  }
+
+  if (drawerTab === 'bookmarks') {
+    const bms = [...(rec.bookmarks || [])].sort((a, b) => a.page - b.page);
+    if (!bms.length) {
+      body.innerHTML = '<div class="drawer-empty">No bookmarks yet. Click or tap the top-right corner of a page in Book view to fold a dog-ear bookmark.</div>';
+      return;
+    }
+    for (const bm of bms) {
+      const card = document.createElement('div');
+      card.className = 'drawer-item';
+      card.innerHTML = `
+        <div class="drawer-item-head">
+          <button class="drawer-jump"></button>
+          <span class="drawer-bm-ch"></span>
+          <button class="drawer-del" title="Remove bookmark">✕</button>
+        </div>`;
+      card.querySelector('.drawer-jump').textContent = `Page ${bm.page}`;
+      card.querySelector('.drawer-bm-ch').textContent = bm.chapter || '';
+      card.querySelector('.drawer-jump').addEventListener('click', () => {
+        tab.view.scrollToPage(bm.page);
+        if (document.documentElement.classList.contains('mobile')) toggleDrawer(false);
+      });
+      card.querySelector('.drawer-del').addEventListener('click', () => {
+        toggleBookmark(tab.docKey, bm.page, bm.chapter);
+        syncDogEar(tab);
+        renderDrawer();
+      });
+      body.appendChild(card);
+    }
+    return;
+  }
+
+  // Notes & Highlights
+  const q = ($('drawer-filter-q').value || '').trim().toLowerCase();
+  const combined = [
+    ...(rec.highlights || []).map((h) => ({ kind: 'highlight', ...h })),
+    ...(rec.notes || []).map((n) => ({ kind: 'note', ...n })),
+  ].sort((a, b) => (a.page - b.page) || ((a.createdAt || 0) - (b.createdAt || 0)));
+
+  const filtered = combined.filter((it) => {
+    if (drawerColorFilter === 'note' && it.kind !== 'note' && !it.note) return false;
+    if (['yellow', 'green', 'blue', 'pink'].includes(drawerColorFilter)) {
+      if (it.kind !== 'highlight' || (it.color || 'yellow') !== drawerColorFilter) return false;
+    }
+    if (q) {
+      const hay = `${it.quote || ''} ${it.note || ''} ${it.text || ''} ${it.chapter || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (!filtered.length) {
+    body.innerHTML = '<div class="drawer-empty">Select text to highlight or add a note — everything you mark is saved here for future reference.</div>';
+    return;
+  }
+
+  for (const it of filtered) {
+    const card = document.createElement('div');
+    card.className = 'drawer-item';
+    const dotCls = it.kind === 'note' ? 'note' : `hl-${it.color || 'yellow'}`;
+    card.innerHTML = `
+      <div class="drawer-item-head">
+        <span class="drawer-dot ${dotCls}"></span>
+        <button class="drawer-jump"></button>
+        <span class="drawer-loc-ch"></span>
+        <button class="drawer-del" title="Delete">✕</button>
+      </div>`;
+    card.querySelector('.drawer-jump').textContent = `p. ${it.page}`;
+    card.querySelector('.drawer-loc-ch').textContent = it.chapter ? `· ${it.chapter}` : '';
+    card.querySelector('.drawer-jump').addEventListener('click', () => {
+      tab.view.scrollToPage(it.page);
+      tab.view.pulseJournalItem(it.id);
+      if (document.documentElement.classList.contains('mobile')) toggleDrawer(false);
+    });
+    card.querySelector('.drawer-del').addEventListener('click', () => {
+      if (it.kind === 'highlight') removeHighlight(tab.docKey, it.id);
+      else removeNote(tab.docKey, it.id);
+      removeEditsByJournalId(tab, it.id);
+      renderDrawer();
+    });
+    if (it.quote) {
+      const bq = document.createElement('blockquote');
+      bq.className = 'drawer-quote';
+      bq.textContent = it.quote;
+      card.appendChild(bq);
+    }
+    const noteText = it.kind === 'note' ? it.text : it.note;
+    if (noteText) {
+      const nb = document.createElement('div');
+      nb.className = 'drawer-note-body';
+      nb.textContent = noteText;
+      card.appendChild(nb);
+    }
+    const editBtn = document.createElement('button');
+    editBtn.className = 'drawer-note-edit';
+    editBtn.textContent = noteText ? 'Edit note' : '+ Add note';
+    editBtn.addEventListener('click', () => {
+      const ta = document.createElement('textarea');
+      ta.className = 'drawer-note-editor';
+      ta.rows = 3;
+      ta.value = noteText || '';
+      editBtn.replaceWith(ta);
+      ta.focus();
+      const saveEdit = () => {
+        const val = ta.value.trim();
+        if (it.kind === 'highlight') updateHighlight(tab.docKey, it.id, { note: val });
+        else if (val) updateNote(tab.docKey, it.id, { text: val });
+        renderDrawer();
+      };
+      ta.addEventListener('blur', saveEdit);
+      ta.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); ta.blur(); }
+        else if (ev.key === 'Escape') renderDrawer();
+      });
+    });
+    card.appendChild(editBtn);
+    body.appendChild(card);
+  }
+}
+
+$('drawer-close')?.addEventListener('click', () => toggleDrawer(false));
+document.querySelectorAll('.drawer-tab').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    drawerTab = btn.dataset.dtab;
+    renderDrawer();
+  });
+});
+$('drawer-filter-q')?.addEventListener('input', renderDrawer);
+document.querySelectorAll('#drawer-color-pills .dcp').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    drawerColorFilter = btn.dataset.filter;
+    document.querySelectorAll('#drawer-color-pills .dcp').forEach((b) =>
+      b.classList.toggle('active', b === btn));
+    renderDrawer();
+  });
+});
+$('drawer-export-md')?.addEventListener('click', async () => {
+  if (!active) return;
+  const rec = getRecord(active.docKey) || { bookmarks: [], highlights: [], notes: [] };
+  const md = exportMarkdown(active.bookMeta?.title || active.title, active.bookMeta?.author || '', rec);
+  try {
+    await navigator.clipboard.writeText(md);
+    setStatus('Notes & highlights copied as Markdown');
+  } catch {
+    setStatus('Could not access clipboard', true);
+  }
+});
+
+// Quick Note Modal
+let qnContext = null;
+
+function openQuickNote(ctx = {}) {
+  const tab = ctx.tab || active;
+  if (!tab) return;
+  const page = ctx.page || tab.view.currentPageNum;
+  qnContext = {
+    tab,
+    page,
+    quote: ctx.quote || '',
+    highlightId: ctx.highlightId || null,
+    color: ctx.color || 'yellow',
+  };
+  $('qn-title').textContent = qnContext.highlightId ? 'Note on Highlight' : 'Add Book Note';
+  const ch = chapterForPage(tab, page);
+  $('qn-loc').textContent = `Page ${page}${ch ? ` · ${ch}` : ''}`;
+  const qEl = $('qn-quote');
+  if (qnContext.quote) {
+    qEl.textContent = qnContext.quote;
+    qEl.classList.remove('hidden');
+  } else {
+    qEl.classList.add('hidden');
+  }
+  const cEl = $('qn-colors');
+  cEl.classList.toggle('hidden', !qnContext.highlightId);
+  cEl.querySelectorAll('.sp-color').forEach((b) =>
+    b.classList.toggle('active', b.dataset.color === qnContext.color));
+  $('qn-input').value = '';
+  $('quick-note-modal').classList.remove('hidden');
+  setTimeout(() => $('qn-input').focus(), 20);
+}
+
+function closeQuickNote() {
+  $('quick-note-modal').classList.add('hidden');
+  qnContext = null;
+}
+
+$('qn-colors')?.addEventListener('click', (e) => {
+  const b = e.target.closest('.sp-color');
+  if (!b || !qnContext) return;
+  qnContext.color = b.dataset.color || 'yellow';
+  $('qn-colors').querySelectorAll('.sp-color').forEach((x) =>
+    x.classList.toggle('active', x === b));
+  if (qnContext.highlightId) {
+    updateHighlight(qnContext.tab.docKey, qnContext.highlightId, { color: qnContext.color });
+    recolorEditsByJournalId(qnContext.tab, qnContext.highlightId, qnContext.color);
+    if (drawerVisible) renderDrawer();
+  }
+});
+$('qn-close')?.addEventListener('click', closeQuickNote);
+$('qn-cancel')?.addEventListener('click', closeQuickNote);
+$('quick-note-modal')?.addEventListener('pointerdown', (e) => {
+  if (e.target === $('quick-note-modal')) closeQuickNote();
+});
+$('qn-save')?.addEventListener('click', () => {
+  if (!qnContext) return;
+  const text = $('qn-input').value.trim();
+  const { tab, page, quote, highlightId } = qnContext;
+  if (!text) { closeQuickNote(); return; }
+  if (highlightId) {
+    updateHighlight(tab.docKey, highlightId, { note: text });
+    for (const ed of tab.edits) {
+      if (ed.journalId === highlightId) ed.note = text;
+    }
+    setStatus('Note attached to highlight');
+  } else {
+    const ch = chapterForPage(tab, page);
+    const id = `nt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    addNote(tab.docKey, {
+      id, page, x: 56, yTop: 560, text, quote, author: getNoteAuthor(), chapter: ch,
+    }, {
+      title: tab.bookMeta?.title || tab.title,
+      author: tab.bookMeta?.author || '',
+      numPages: tab.pdf.numPages,
+    });
+    createNoteAt(tab, page, 56, 560, { text, quote, journalId: id });
+    setStatus(`Note saved on page ${page}`);
+  }
+  if (drawerVisible && tab === active) renderDrawer();
+  closeQuickNote();
+});
+$('qn-input')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { e.stopPropagation(); closeQuickNote(); }
+  else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('qn-save').click(); }
 });
 
 // ---------------------------------------------------------------- ui glue
@@ -803,6 +1366,7 @@ applyIcons({
   'btn-sidebar': 'sidebar', 'btn-rotate-doc': 'rotate', 'btn-ocr': 'ocr',
   'btn-open': 'open', 'btn-save': 'save', 'btn-saveas': 'saveas', 'btn-print': 'print',
   'btn-zoom-out': 'zoomout', 'btn-zoom-in': 'zoomin', 'btn-fit': 'fit', 'btn-book': 'book',
+  'btn-journal': 'journal',
   'btn-split': 'split', 'btn-compare': 'compare', 'btn-combine': 'combine',
   'btn-split-pdf': 'splitPdf',
   'tool-select': 'select', 'tool-redact': 'redact', 'tool-whiteout': 'whiteout',
@@ -826,6 +1390,7 @@ $('btn-fit').addEventListener('click', () => {
   updateZoomLabel();
 });
 $('btn-book')?.addEventListener('click', () => toggleBookMode());
+$('btn-journal')?.addEventListener('click', () => toggleDrawer());
 $('btn-sidebar').addEventListener('click', toggleSidebar);
 $('btn-rotate-doc').addEventListener('click', () => structuralOp(active, (b) => rotateAllPages(b)));
 $('btn-ocr').addEventListener('click', () => runOcr());
@@ -1057,6 +1622,7 @@ window.addEventListener('keydown', (e) => {
       $('page-input').select();
     }
     else if (k === 'b' && e.shiftKey) { e.preventDefault(); toggleBookMode(); }
+    else if (k === 'n' && e.shiftKey) { e.preventDefault(); toggleDrawer(); }
     else if (k === 'b') { e.preventDefault(); toggleSidebar(); }
     else if (k === 'r' && e.shiftKey) { e.preventDefault(); if (active) structuralOp(active, (b) => rotateAllPages(b)); }
     else if (k === 'e' && e.shiftKey) { e.preventDefault(); if (active) splitPdf.open(); }
@@ -1109,6 +1675,10 @@ window.addEventListener('keydown', (e) => {
     setTool('select');
     closeComparePanel();
     closeOcrPopup();
+    if (drawerVisible) toggleDrawer(false);
+    if (!$('quick-note-modal').classList.contains('hidden')) closeQuickNote();
+  } else if (e.key === 'd' && active) {
+    handleToggleBookmark(active);
   } else if (e.key === 'PageDown' || e.key === ' ' || e.key === 'j' || e.key === 'n') {
     if (active) {
       e.preventDefault();
@@ -1173,7 +1743,7 @@ window.addEventListener('drop', async (e) => {
   e.preventDefault();
   document.body.classList.remove('dragging');
   for (const file of e.dataTransfer.files) {
-    if (!/\.(pdf|udf)$/i.test(file.name)) continue;
+    if (!/\.(pdf|udf|epub)$/i.test(file.name)) continue;
     const path = native.pathForFile(file);
     const buf = await file.arrayBuffer();
     await openBytes(new Uint8Array(buf), file.name, path || null);
@@ -1214,7 +1784,20 @@ window.egpdfShell = {
   onSpreadChange: (cb) => spreadListeners.push(cb),
   isSidebarVisible: () => sidebarVisible,
   toggleSidebar,
+  isDrawerVisible: () => drawerVisible,
+  toggleDrawer,
+  openQuickNote,
+  toggleBookmark: (page = null) => handleToggleBookmark(active, page),
+  isSpreadBookmarked: () => isSpreadBookmarked(active),
+  chapterForPage: (tab, p) => chapterForPage(tab || active, p || active?.view?.currentPageNum || 1),
+  getEpubPrefs,
+  reformatEpub,
+  setSelectionSuppressed,
+  refreshSelectionPopup: updateSelectionPopup,
+  hideSelectionPopup,
   closeOverlays: () => {
+    if (!$('quick-note-modal').classList.contains('hidden')) { closeQuickNote(); return true; }
+    if (drawerVisible) { toggleDrawer(false); return true; }
     if (splitPdf.isOpen()) { splitPdf.close(); return true; }
     if (combine.isOpen()) { combine.close(); return true; }
     if (isPrintPreviewOpen()) { $('print-close').click(); return true; }
@@ -1241,6 +1824,15 @@ import('./autotest.js').then((m) =>
     toggleBookMode,
     setViewMode,
     setCoverPage: (on) => active?.view.setCoverPage(on),
+    toggleDrawer,
+    highlightSelectionWithColor,
+    openQuickNote,
+    exportMarkdown: () => {
+      if (!active) return '';
+      return exportMarkdown(active.bookMeta?.title || active.title, active.bookMeta?.author || '', getRecord(active.docKey));
+    },
+    getJournalRecord: (tab = active) => tab ? getRecord(tab.docKey) : null,
+    updateSelectionPopup,
     runCompare,
     toggleSidebar,
     getPanes: () => paneTabs,

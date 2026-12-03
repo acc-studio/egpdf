@@ -123,9 +123,9 @@ html.mobile.fold-has-hinge .doc-scroll.book-mode:not(.book-zoomed) .book-right {
 #m-book-bar {
   position: fixed; z-index: 65; left: 50%; bottom: 16px;
   transform: translateX(-50%);
-  width: min(560px, calc(100vw - 24px));
+  width: min(620px, calc(100vw - 20px));
   height: 52px; padding: 0 8px;
-  display: flex; align-items: center; gap: 6px;
+  display: flex; align-items: center; gap: 4px;
   border-radius: 26px;
   background: rgba(255,255,255,0.88);
   backdrop-filter: blur(18px);
@@ -653,3 +653,35 @@ html.is-unfolded .pp-zoom { display: block; }
 html.is-unfolded #combine-preview { display: flex; }
 html.is-unfolded .combine-col { width: 210px; }
 html.is-unfolded .combine-thumb { width: auto; }
+
+/* EPUB badge & reading progress bar on Home */
+.mh-epub { font-size: 10.5px; font-weight: 700; letter-spacing: 0.5px; color: var(--accent); }
+.mh-progress {
+  margin-top: 5px; height: 3px; border-radius: 2px; overflow: hidden;
+  background: var(--surface-2);
+}
+.mh-progress span { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
+
+/* EPUB typography + front cover subtitle in Book Options */
+.m-opt-section.hidden { display: none; }
+.m-epub-typo { display: flex; align-items: center; gap: 8px; }
+.m-epub-fam { flex: 1; }
+.m-epub-size {
+  display: flex; align-items: center; gap: 4px;
+  padding: 3px; border-radius: 11px; background: var(--surface-2);
+}
+.m-epub-size button {
+  width: 34px; height: 32px; border: none; border-radius: 8px;
+  background: var(--surface); color: var(--text); font: inherit; font-weight: 700;
+}
+#m-epub-size-val { min-width: 32px; text-align: center; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.m-opt-sub { display: block; font-size: 11px; color: var(--text-dim); margin-top: 1px; }
+
+/* Mobile selection popup & Reader Notebook Drawer */
+.mobile #selection-popup { gap: 4px; padding: 5px 7px; border-radius: 12px; }
+.mobile #selection-popup button { padding: 7px 10px; font-size: 13px; }
+.mobile .sp-color { width: 22px !important; height: 22px !important; }
+.mobile #reader-drawer { width: min(400px, 100vw); }
+html.is-folded #reader-drawer { width: 100vw; border-left: none; }
+#m-book-bar .m-icon { width: 36px; height: 36px; border-radius: 50%; }
+#m-book-bar .m-icon svg { width: 19px; height: 19px; }

@@ -35,10 +35,10 @@
                 <data android:scheme="content" />
                 <data android:scheme="file" />
                 <data android:mimeType="application/pdf" />
+                <data android:mimeType="application/epub+zip" />
             </intent-filter>
 
-            <!-- UYAP documents (.udf): no MIME type of their own, so WhatsApp,
-                 mail and file managers hand them over as binary or zip -->
+            <!-- UYAP documents (.udf) & EPUB books (.epub) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -58,6 +58,8 @@
                 <data android:mimeType="*/*" />
                 <data android:pathPattern=".*\\.udf" />
                 <data android:pathPattern=".*\\..*\\.udf" />
+                <data android:pathPattern=".*\\.epub" />
+                <data android:pathPattern=".*\\..*\\.epub" />
             </intent-filter>
 
             <!-- "Share → egPDF" -->
@@ -66,6 +68,7 @@
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="application/pdf" />
+                <data android:mimeType="application/epub+zip" />
                 <data android:mimeType="application/octet-stream" />
                 <data android:mimeType="application/zip" />
             </intent-filter>

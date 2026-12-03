@@ -1,7 +1,7 @@
 {
   "name": "egpdf",
   "productName": "egPDF",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Minimal local PDF reader and editor",
   "main": "main.js",
   "scripts": {
@@ -68,6 +68,12 @@
         "ext": "udf",
         "name": "UYAP Document",
         "description": "UYAP Document",
+        "role": "Viewer"
+      },
+      {
+        "ext": "epub",
+        "name": "EPUB Book",
+        "description": "EPUB E-Book",
         "role": "Viewer"
       }
     ]
