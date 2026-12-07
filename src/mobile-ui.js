@@ -517,6 +517,7 @@ export function initMobile() {
       ['btn-saveas', 'saveas', 'Save as'],
       [share, MICONS.share, 'Share'],
       ['btn-print', 'print', 'Print'],
+      ['btn-password', 'lock', 'Password'],
       ['btn-open', 'open', 'Open file', { always: true }],
     ]],
     ['Mark up', [

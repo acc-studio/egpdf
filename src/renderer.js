@@ -19,6 +19,7 @@ import { SplitPdf, parsePageRange } from './split.js';
 import { initUpdates } from './update.js';
 import { isUdf, udfToPdf } from './udf.js';
 import { isEpub, epubToPdf } from './epub.js';
+import { looksEncrypted, decryptPdf, encryptPdf, WrongPasswordError } from './crypt.js';
 import {
   docKey, getRecord, saveProgress, isBookmarked, toggleBookmark,
   addHighlight, updateHighlight, removeHighlight,
@@ -232,6 +233,7 @@ function updateChrome() {
   }
   updateZoomLabel();
   updateBookBtn();
+  $('btn-password').classList.toggle('active', !!active?.password);
   syncDogEar(active);
   if (sidebarVisible && organizer.tab !== active) organizer.show(active);
   if (drawerVisible) renderDrawer();
@@ -276,7 +278,7 @@ function refitAll() {
 // ---------------------------------------------------------------- tabs
 
 function isDirty(tab) {
-  return tab.formsDirty || tab.edits.some((e) => !e._fromJournal) || tab.structDirty;
+  return tab.formsDirty || tab.edits.some((e) => !e._fromJournal) || tab.structDirty || !!tab.passwordDirty;
 }
 
 function getEpubPrefs() {
@@ -382,6 +384,19 @@ async function openBytes(bytes, name, filePath = null) {
     filePath = null;
     fromUdf = true;
   }
+  // Password-protected PDFs are decrypted once here; the tab works on plain
+  // bytes and Save encrypts again with the same password (see crypt.js).
+  let password = null;
+  let droppedRestrictions = false;
+  if (!fromEpub && !fromUdf && looksEncrypted(data)) {
+    const res = await unlockPdf(data, name);
+    if (!res) { setStatus(`${name} was not opened — it needs a password`); return; }
+    if (res.bytes) {
+      data = res.bytes;
+      password = res.password || null;
+      droppedRestrictions = !res.password;
+    }
+  }
   let pdf;
   try {
     pdf = await loadPdf(data);
@@ -402,6 +417,8 @@ async function openBytes(bytes, name, filePath = null) {
     docKey: docKey(sourcePath || filePath, name, pdf.numPages),
     origBytes: data,
     pdf,
+    password, // non-null: the file is password-protected and Save keeps it so
+    passwordDirty: false,
     edits: [],
     formsDirty: false,
     structDirty: false,
@@ -434,6 +451,143 @@ async function openBytes(bytes, name, filePath = null) {
 
   if (fromUdf) setStatus(`${name.replace(/\.pdf$/i, '.udf')}: UYAP document, shown as PDF. Save creates a PDF copy.`);
   else if (fromEpub) setStatus(`${epubRes.meta?.title || name} · ${pdf.numPages} pages`);
+  else if (password) setStatus(`${name}: unlocked — saving keeps it password-protected`);
+  else if (droppedRestrictions) setStatus(`${name}: had permission restrictions (no open password) — they are not kept when you save`);
+}
+
+// Decrypt an encrypted PDF, asking for its password when the file needs one.
+// Resolves to { bytes, password } (bytes null if it was not really
+// encrypted), or null when the user cancels.
+async function unlockPdf(data, name) {
+  try {
+    // Files that only restrict permissions open with an empty password.
+    const bytes = await decryptPdf(data, '');
+    return { bytes, password: '' };
+  } catch (e) {
+    if (!(e instanceof WrongPasswordError)) {
+      setStatus(`Could not decrypt ${name}: ${e.message || e}`, true);
+      return null;
+    }
+  }
+  let result = null;
+  const ok = await askPassword({
+    mode: 'open',
+    title: 'Password required',
+    sub: `“${name}” is protected. Enter its password to open it.`,
+    verify: async (pw) => {
+      try {
+        result = { bytes: await decryptPdf(data, pw), password: pw };
+        return null;
+      } catch (e) {
+        if (e instanceof WrongPasswordError) return 'Incorrect password — try again.';
+        return `Could not decrypt: ${e.message || e}`;
+      }
+    },
+  });
+  return ok ? result : null;
+}
+
+// ---------------------------------------------------------------- password dialog
+
+let pwPending = null;
+
+/**
+ * mode 'open': one field; `verify(pw)` returns an error string to keep the
+ *   dialog open, or null to accept. Resolves true/false.
+ * mode 'set': new password + confirmation, plus "Remove password" when the
+ *   tab already has one. Resolves { password } | { remove: true } | null.
+ */
+function askPassword({ mode, title, sub, verify = null, canRemove = false }) {
+  if (pwPending) pwPending(null);
+  const setMode = mode === 'set';
+  $('pw-title').textContent = title;
+  $('pw-sub').textContent = sub || '';
+  $('pw-error').textContent = '';
+  $('pw-input').value = '';
+  $('pw-confirm').value = '';
+  $('pw-input').placeholder = setMode ? 'New password' : 'Password';
+  $('pw-confirm').classList.toggle('hidden', !setMode);
+  $('pw-remove').classList.toggle('hidden', !(setMode && canRemove));
+  $('pw-ok').textContent = setMode ? 'Protect' : 'Open';
+  $('pw-modal').classList.remove('hidden');
+  setTimeout(() => $('pw-input').focus(), 0);
+  return new Promise((resolve) => {
+    let busy = false;
+    const finish = (value) => {
+      pwPending = null;
+      $('pw-card').onsubmit = null;
+      $('pw-remove').onclick = null;
+      $('pw-modal').classList.add('hidden');
+      $('pw-input').value = '';
+      $('pw-confirm').value = '';
+      resolve(value);
+    };
+    pwPending = (v) => finish(mode === 'open' ? false : v);
+    $('pw-remove').onclick = () => finish({ remove: true });
+    $('pw-card').onsubmit = async (ev) => {
+      ev.preventDefault();
+      if (busy) return;
+      const pw = $('pw-input').value;
+      if (setMode) {
+        if (!pw) { $('pw-error').textContent = 'Enter a password.'; return; }
+        if (pw !== $('pw-confirm').value) { $('pw-error').textContent = 'The passwords do not match.'; return; }
+        finish({ password: pw });
+        return;
+      }
+      busy = true;
+      $('pw-ok').disabled = true;
+      $('pw-error').textContent = '';
+      const err = await verify(pw);
+      busy = false;
+      $('pw-ok').disabled = false;
+      if (err) {
+        $('pw-error').textContent = err;
+        $('pw-input').select();
+        return;
+      }
+      finish(true);
+    };
+  });
+}
+
+function cancelPasswordDialog() {
+  if (pwPending) { pwPending(null); return true; }
+  return false;
+}
+
+$('pw-cancel').addEventListener('click', cancelPasswordDialog);
+$('pw-close').addEventListener('click', cancelPasswordDialog);
+$('pw-modal').addEventListener('pointerdown', (e) => { if (e.target === $('pw-modal')) cancelPasswordDialog(); });
+// Keys typed in the dialog never reach the app's shortcuts.
+$('pw-card').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') cancelPasswordDialog();
+  e.stopPropagation();
+});
+
+async function passwordCommand() {
+  if (!active) return;
+  const tab = active;
+  if (tab.isEpub) { setStatus('Books opened from EPUB cannot be password-protected', true); return; }
+  const res = await askPassword({
+    mode: 'set',
+    title: tab.password ? 'Change password' : 'Protect with password',
+    sub: tab.password
+      ? 'This PDF is password-protected. Set a new password, or remove it. Takes effect when you save.'
+      : 'Anyone opening the saved PDF will need this password. It is encrypted with AES-256 — if you forget the password, the file cannot be recovered.',
+    canRemove: !!tab.password,
+  });
+  if (!res) return;
+  tab.password = res.remove ? null : res.password;
+  tab.passwordDirty = true;
+  renderTabBar();
+  updateChrome();
+  setStatus(res.remove ? 'Password will be removed when you save' : 'Password set — save to apply it');
+}
+
+// Bytes as they should be written to disk: encrypted when the tab has a password.
+async function diskBytes(tab) {
+  const bytes = await buildSavedPdf(tab);
+  return tab.password ? await encryptPdf(bytes, tab.password) : bytes;
 }
 
 async function reformatEpub(tab, nextPrefs) {
@@ -599,10 +753,12 @@ async function saveActive(saveAs = false) {
   setStatus('Saving…');
   try {
     const bytes = await buildSavedPdf(tab);
-    await native.writeFile(target, bytes);
-    // the edits are now baked into the saved bytes — drop the overlays
+    await native.writeFile(target, tab.password ? await encryptPdf(bytes, tab.password) : bytes);
+    // the edits are now baked into the saved bytes — drop the overlays (the
+    // tab keeps working on the plain bytes; only the file is encrypted)
+    tab.passwordDirty = false;
     await reloadTab(tab, bytes, { filePath: target, edits: [], resetHistory: true });
-    setStatus(`Saved  ${target}`);
+    setStatus(`Saved  ${target}${tab.password ? '  (password-protected)' : ''}`);
   } catch (e) {
     console.error(e);
     setStatus(`Save failed: ${e.message || e}`, true);
@@ -1365,6 +1521,7 @@ async function startImageTool() {
 applyIcons({
   'btn-sidebar': 'sidebar', 'btn-rotate-doc': 'rotate', 'btn-ocr': 'ocr',
   'btn-open': 'open', 'btn-save': 'save', 'btn-saveas': 'saveas', 'btn-print': 'print',
+  'btn-password': 'lock',
   'btn-zoom-out': 'zoomout', 'btn-zoom-in': 'zoomin', 'btn-fit': 'fit', 'btn-book': 'book',
   'btn-journal': 'journal',
   'btn-split': 'split', 'btn-compare': 'compare', 'btn-combine': 'combine',
@@ -1382,6 +1539,7 @@ $('btn-open-empty').addEventListener('click', openDialog);
 $('btn-save').addEventListener('click', () => saveActive(false));
 $('btn-saveas').addEventListener('click', () => saveActive(true));
 $('btn-print').addEventListener('click', printActive);
+$('btn-password').addEventListener('click', passwordCommand);
 $('btn-zoom-in').addEventListener('click', () => zoomBy(1.15));
 $('btn-zoom-out').addEventListener('click', () => zoomBy(1 / 1.15));
 $('btn-fit').addEventListener('click', () => {
@@ -1769,7 +1927,7 @@ window.egpdfShell = {
   isDirty,
   openPaths,
   save: () => saveActive(false),
-  savedBytes: (tab) => buildSavedPdf(tab),
+  savedBytes: (tab) => diskBytes(tab),
   undo,
   setStatus,
   toggleSearch,
@@ -1796,6 +1954,7 @@ window.egpdfShell = {
   refreshSelectionPopup: updateSelectionPopup,
   hideSelectionPopup,
   closeOverlays: () => {
+    if (cancelPasswordDialog()) return true;
     if (!$('quick-note-modal').classList.contains('hidden')) { closeQuickNote(); return true; }
     if (drawerVisible) { toggleDrawer(false); return true; }
     if (splitPdf.isOpen()) { splitPdf.close(); return true; }
@@ -1819,6 +1978,9 @@ import('./autotest.js').then((m) =>
   m.maybeRunAutotest({
     getActive: () => active,
     openPaths,
+    diskBytes,
+    passwordCommand,
+    isDirty,
     search,
     toggleSplit,
     toggleBookMode,

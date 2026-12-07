@@ -567,6 +567,59 @@ export async function maybeRunAutotest(ctx) {
     };
     await window.native.testCapture(out('t14-udf.png'));
 
+    // 14b) Password-protected PDF: dialog rejects a wrong password, opens with
+    // the right one, the tab works on decrypted bytes, and the bytes written
+    // to disk are encrypted again (or plain once the password is removed).
+    {
+      const $ = (id) => document.getElementById(id);
+      const modalOpen = () => !$('pw-modal').classList.contains('hidden');
+      const opening = ctx.openPaths([out('sample-locked.pdf')]);
+      await waitFor(modalOpen, 'password dialog');
+      $('pw-input').value = 'wrong';
+      $('pw-card').requestSubmit();
+      await waitFor(() => $('pw-error').textContent.length > 0, 'wrong password error');
+      const wrongRejected = modalOpen();
+      await window.native.testCapture(out('t14b-password.png'));
+      $('pw-input').value = 'gizli-2026';
+      $('pw-card').requestSubmit();
+      await opening;
+      const lockedTab = ctx.getActive();
+      await waitFor(() => lockedTab?.view?.holders[0]?._rendered, 'locked p1');
+      const p1 = (await (await lockedTab.pdf.getPage(1)).getTextContent()).items.map((i) => i.str).join(' ');
+      const fields = Object.keys(await lockedTab.pdf.getFieldObjects() || {});
+      const meta = await lockedTab.pdf.getMetadata();
+      const enc = await ctx.diskBytes(lockedTab);
+      await window.native.writeFile(out('locked-saved.pdf'), enc);
+      const { looksEncrypted, decryptPdf } = await import('./crypt.js');
+      let wrongOnSaved = false;
+      try { await decryptPdf(enc, 'nope'); } catch (e) { wrongOnSaved = e.name === 'WrongPasswordError'; }
+      const reopened = await decryptPdf(enc, 'gizli-2026');
+      // Remove the password through the dialog
+      const cmd = ctx.passwordCommand();
+      await waitFor(modalOpen, 'password command dialog');
+      const removeOffered = !$('pw-remove').classList.contains('hidden');
+      $('pw-remove').click();
+      await cmd;
+      const plain = await ctx.diskBytes(lockedTab);
+      await window.native.writeFile(out('unlocked-saved.pdf'), plain);
+      results.locked = {
+        dialogShown: true,
+        wrongRejected,
+        modalClosed: !modalOpen(),
+        pages: lockedTab.pdf.numPages,
+        text: p1.includes('CONFIDENTIAL SETTLEMENT AGREEMENT'),
+        fields: fields.length,
+        title: meta?.info?.Title || '',
+        hadPassword: true,
+        savedEncrypted: looksEncrypted(enc),
+        savedWrongRejected: wrongOnSaved,
+        savedReopens: !!reopened && !looksEncrypted(reopened),
+        removeOffered,
+        removedDirty: lockedTab.password === null && ctx.isDirty(lockedTab),
+        unlockedPlain: !looksEncrypted(plain),
+      };
+    }
+
     // 15) Book Read View: two pages side-by-side, spread stepping, cover page, clean restore
     await ctx.openPaths([out('sample.pdf')]);
     await sleep(300);

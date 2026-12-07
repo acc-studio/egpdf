@@ -47,8 +47,19 @@ const p3 = doc.addPage([595, 842]);
 p3.drawText('Page 3 - searching for the word aardvark should land here.', { x: 60, y: 770, size: 12, font });
 p3.drawText('The aardvark appears twice: aardvark.', { x: 60, y: 740, size: 12, font });
 
-writeFileSync(outPath, await doc.save());
+const sampleBytes = await doc.save();
+writeFileSync(outPath, sampleBytes);
 console.log('fixture written:', outPath);
+
+// The same document, password-protected (AES-256, xref streams) — opened via
+// the password dialog and saved back encrypted by the password checks.
+{
+  const { PDFDocument: SecurePDF } = await import('@cantoo/pdf-lib');
+  const locked = await SecurePDF.load(sampleBytes);
+  locked.setTitle('Kilitli belge — şifreli');
+  locked.encrypt({ userPassword: 'gizli-2026', ownerPassword: 'sahip-2026' });
+  writeFileSync(outPath.replace(/\.pdf$/i, '-locked.pdf'), await locked.save());
+}
 
 // A small UYAP document (.udf) next to it: Turkish text with a bold run, a
 // numbered list and a two-column table — the shapes real court documents use.
