@@ -3,4 +3,5 @@
     <!-- shared PDFs (Share) and downloaded updates (egPDF.apk) -->
     <cache-path name="share" path="share/" />
     <cache-path name="updates" path="updates/" />
+    <external-path name="external_files" path="." />
 </paths>

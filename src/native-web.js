@@ -261,7 +261,46 @@ export function createNativeWeb() {
     // Web build has no installed version and no self-updater — the About
     // dialog shows "Web version" and hides its update controls.
     async getVersion() { return null; },
-    openExternal(url) { if (/^https?:/i.test(url)) window.open(url, '_blank', 'noopener'); },
+    openExternal(url) {
+      if (/^(mailto|tel):/i.test(url)) {
+        const a = document.createElement('a');
+        a.href = url;
+        a.rel = 'noopener noreferrer';
+        a.click();
+        return;
+      }
+      if (/^(https?|ftp):/i.test(url)) window.open(url, '_blank', 'noopener');
+    },
+    async resolveLink(basePath, rawTarget) {
+      const raw = String(rawTarget || '').trim();
+      if (basePath && /^(https?|file):\/\//i.test(basePath)) {
+        try {
+          const hashIdx = raw.indexOf('#');
+          const pathPart = (hashIdx >= 0 ? raw.slice(0, hashIdx) : raw).replace(/\\/g, '/');
+          const fragment = hashIdx >= 0 ? (raw.slice(hashIdx + 1) || null) : null;
+          const resolved = new URL(pathPart, basePath);
+          const urlStr = resolved.href;
+          const ext = (resolved.pathname.match(/\.[^./]+$/)?.[0] || '').toLowerCase();
+          if (ext === '.pdf' || ext === '.udf' || ext === '.epub') {
+            return { ok: true, kind: 'in-app-url', url: urlStr, fragment };
+          }
+          if (/^https?:/i.test(urlStr)) {
+            return { ok: true, kind: 'external-url', url: urlStr + (fragment ? `#${fragment}` : '') };
+          }
+        } catch {
+          return { ok: false, error: `Invalid linked URL: ${raw}` };
+        }
+      }
+      const name = raw.split('#')[0].replace(/\\/g, '/').split('/').pop() || raw;
+      return {
+        ok: false,
+        code: 'web-no-fs',
+        error: `Open "${name}" in egPDF or use the desktop/Android app to follow relative file links.`,
+      };
+    },
+    async openPath() {
+      return { ok: false, error: 'Opening local files is only supported in the desktop and Android apps.' };
+    },
     update: null,
 
     async getTestConfig() { return null; },

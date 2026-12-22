@@ -375,6 +375,16 @@ html.read-tone-night .book-blank-page {
 .page-holder .textLayer span { user-select: text; -webkit-user-select: text; }
 .page-holder .textLayer span::selection { background: rgba(59, 111, 245, 0.35); }
 .page-holder .annotationLayer { z-index: 3; }
+.annotationLayer .linkAnnotation > a {
+  cursor: pointer;
+  border-radius: 2px;
+  transition: background-color 0.12s ease;
+}
+.annotationLayer .linkAnnotation:not(.hasBorder) > a:hover {
+  opacity: 1;
+  background-color: var(--accent-soft);
+  box-shadow: none;
+}
 
 /* edit overlay */
 .edit-layer { position: absolute; inset: 0; z-index: 4; }

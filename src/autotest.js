@@ -739,6 +739,126 @@ export async function maybeRunAutotest(ctx) {
       mdHasNote: md.includes('Key Turkish phrase') && md.includes('Bookmarks'),
     };
 
+    // 17) Hyperlink support: internal GoTo, Named, GoToR (with target page),
+    // percent-encoded & raw UTF-8 Turkish relative URIs, /Launch (.udf),
+    // /Win-only /Launch (tab reuse), missing, blocked, external https, and
+    // external non-PDF resolution.
+    await ctx.openPaths([out('links.pdf')]);
+    await sleep(300);
+    const linksTab = ctx.getActive();
+    await waitFor(() => linksTab?.view?.holders[0]?._rendered, 'links p1');
+    await sleep(250);
+    const linkAnchors = [...linksTab.view.holders[0].querySelectorAll('.annotationLayer .linkAnnotation > a')];
+    const statusText = () => document.getElementById('status-left')?.textContent || '';
+    const findAnchor = (pred) => linkAnchors.find(pred);
+
+    // Annot order matches creation order in test/make-sample.mjs (0..9)
+    // 1) Internal GoTo -> page 2
+    const goToAnchor = linkAnchors[0];
+    goToAnchor?.click();
+    await waitFor(() => linksTab.view.currentPageNum === 2, 'link internal GoTo p2');
+    const internalGoToPage = linksTab.view.currentPageNum;
+    linksTab.view.scrollToPage(1);
+    await waitFor(() => linksTab.view.currentPageNum === 1, 'link back to p1');
+
+    // 2) Named NextPage -> page 2
+    const namedAnchor = linkAnchors[1];
+    namedAnchor?.click();
+    await waitFor(() => linksTab.view.currentPageNum === 2, 'link named NextPage p2');
+    const namedNextPage = linksTab.view.currentPageNum;
+    linksTab.view.scrollToPage(1);
+    await waitFor(() => linksTab.view.currentPageNum === 1, 'link back to p1 after named');
+
+    // 3) GoToR -> docs/linked.pdf page 2
+    const goToRAnchor = findAnchor((a) => (a.dataset.egpdfHref || '').includes('docs/linked.pdf'));
+    goToRAnchor?.click();
+    await waitFor(() => ctx.getActive()?.title === 'linked.pdf', 'link GoToR linked.pdf');
+    const linkedTab = ctx.getActive();
+    await waitFor(() => linkedTab.view.holders[1]?._rendered || linkedTab.view.currentPageNum === 2, 'linked p2');
+    const goToRPage = linkedTab.view.currentPageNum;
+    const goToRCount = ctx.getTabs().filter((t) => t.title === 'linked.pdf').length;
+
+    // 7) /Win-only /Launch -> docs\linked.pdf (should reuse existing tab)
+    ctx.activateTab(linksTab);
+    await sleep(150);
+    const winAnchor = findAnchor((a) => (a.dataset.egpdfHref || '').includes('docs\\linked.pdf'));
+    winAnchor?.click();
+    await waitFor(() => ctx.getActive() === linkedTab, 'link Win-only reuse linked.pdf');
+    const winLaunchReused = ctx.getActive() === linkedTab
+      && ctx.getTabs().filter((t) => t.title === 'linked.pdf').length === goToRCount;
+
+    // 4) Percent-encoded Turkish URI -> docs/ek%20belge%20%C5%9F.pdf
+    ctx.activateTab(linksTab);
+    await sleep(150);
+    const encTrAnchor = findAnchor((a) => (a.dataset.egpdfHref || '').includes('ek%20belge'));
+    encTrAnchor?.click();
+    await waitFor(() => ctx.getActive()?.title === 'ek belge ş.pdf', 'link encoded Turkish PDF');
+    const trTab = ctx.getActive();
+    await waitFor(() => trTab.view.holders[0]?._rendered, 'tr pdf p1');
+    const trText = (await (await trTab.pdf.getPage(1)).getTextContent()).items.map((i) => i.str).join(' ');
+    const encodedTurkishOk = trText.includes('Turkish Linked Document OK');
+
+    // 5) Raw UTF-8 Turkish URI -> reuses ek belge ş.pdf tab
+    ctx.activateTab(linksTab);
+    await sleep(150);
+    const rawTrAnchor = findAnchor((a) => (a.dataset.egpdfHref || '').includes('ek belge') && !(a.dataset.egpdfHref || '').includes('%20'));
+    rawTrAnchor?.click();
+    await waitFor(() => ctx.getActive() === trTab, 'link raw UTF-8 Turkish reuse');
+    const rawTurkishReused = ctx.getActive() === trTab
+      && ctx.getTabs().filter((t) => t.title === 'ek belge ş.pdf').length === 1;
+
+    // 6) /Launch -> sample.udf (reuses the already-open sample.udf tab from step 13)
+    ctx.activateTab(linksTab);
+    await sleep(150);
+    const udfAnchor = findAnchor((a) => (a.dataset.egpdfHref || '').includes('sample.udf'));
+    const beforeUdfCount = ctx.getTabs().filter((t) => t.sourcePath?.endsWith('sample.udf')).length;
+    udfAnchor?.click();
+    await waitFor(() => ctx.getActive()?.sourcePath?.endsWith('sample.udf'), 'link Launch sample.udf');
+    const udfLinkedTab = ctx.getActive();
+    const afterUdfCount = ctx.getTabs().filter((t) => t.sourcePath?.endsWith('sample.udf')).length;
+    const udfLinkedOk = !!udfLinkedTab?.sourcePath?.endsWith('sample.udf')
+      && udfLinkedTab?.title === 'sample.pdf'
+      && (beforeUdfCount === 0 ? afterUdfCount === 1 : afterUdfCount === beforeUdfCount);
+
+    // 8) Missing target shows clear error without crashing
+    ctx.activateTab(linksTab);
+    await sleep(150);
+    const missingAnchor = findAnchor((a) => (a.dataset.egpdfHref || '').includes('does-not-exist.pdf'));
+    missingAnchor?.click();
+    await waitFor(() => statusText().toLowerCase().includes('not found'), 'link missing error');
+    const missingStatus = statusText();
+
+    // 9) Blocked executable target shows blocked error without executing
+    const blockedAnchor = findAnchor((a) => (a.dataset.egpdfHref || '').includes('blocked.bat'));
+    blockedAnchor?.click();
+    await waitFor(() => statusText().toLowerCase().includes('blocked'), 'link blocked error');
+    const blockedStatus = statusText();
+
+    // 10) External https anchor keeps real href + target=_blank (do not click on CI)
+    const extAnchor = findAnchor((a) => (a.dataset.egpdfHref || '').startsWith('https://example.com'));
+    const externalOk = !!extAnchor
+      && extAnchor.href.startsWith('https://example.com')
+      && extAnchor.target === '_blank'
+      && extAnchor.rel.includes('noopener');
+
+    // External non-PDF local file resolution (do not spawn Notepad on CI)
+    const readmeRes = await window.native.resolveLink(linksTab.filePath, 'docs/readme.txt');
+
+    results.links = {
+      renderedCount: linkAnchors.length,
+      internalGoToPage,
+      namedNextPage,
+      goToRPage,
+      winLaunchReused,
+      encodedTurkishOk,
+      rawTurkishReused,
+      udfLinkedOk,
+      missingOk: missingStatus.toLowerCase().includes('not found'),
+      blockedOk: blockedStatus.toLowerCase().includes('blocked'),
+      externalOk,
+      readmeResolvedKind: readmeRes?.ok ? readmeRes.kind : null,
+    };
+
     results.ok = true;
   } catch (e) {
     results.ok = false;

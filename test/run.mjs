@@ -197,6 +197,20 @@ const checks = [
     r.epub?.popupNonOverlapping === true],
   ['epub: colored highlight + note saved to journal & Markdown export',
     r.epub?.hlAdded === true && r.epub?.drawerVisibleAfterOpen === true && r.epub?.drawerCards >= 1 && r.epub?.mdHasNote === true],
+  ['links: all 10 link annotations render clickable <a> elements',
+    r.links?.renderedCount === 10],
+  ['links: internal GoTo and Named NextPage jump to page 2',
+    r.links?.internalGoToPage === 2 && r.links?.namedNextPage === 2],
+  ['links: GoToR opens target PDF at specified page and /Win-only Launch reuses tab',
+    r.links?.goToRPage === 2 && r.links?.winLaunchReused === true],
+  ['links: percent-encoded & raw UTF-8 Turkish relative links open and reuse tab',
+    r.links?.encodedTurkishOk === true && r.links?.rawTurkishReused === true],
+  ['links: /Launch opens sibling .udf document',
+    r.links?.udfLinkedOk === true],
+  ['links: missing & blocked targets report errors safely',
+    r.links?.missingOk === true && r.links?.blockedOk === true],
+  ['links: external https href/target=_blank and non-PDF file resolution',
+    r.links?.externalOk === true && r.links?.readmeResolvedKind === 'external-file'],
 ];
 
 console.log('');

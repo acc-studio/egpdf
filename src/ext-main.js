@@ -50,7 +50,7 @@ async function openFromHash() {
     const res = await fetch(url, { credentials: 'include' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const bytes = new Uint8Array(await res.arrayBuffer());
-    await window.egpdfOpenBytes(bytes, pdfName(url, res));
+    await window.egpdfOpenBytes(bytes, pdfName(url, res), url);
   } catch (e) {
     const local = /^file:/i.test(url);
     showProblem(

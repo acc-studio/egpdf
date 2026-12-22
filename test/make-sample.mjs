@@ -1,8 +1,9 @@
 // Generates the fixture PDF used by the end-to-end suite: three pages with
 // text to redact/search, an AcroForm page (text fields, checkbox, multiline
 // notes with an adversarial auto-fit font size), and a search target page.
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
-import { writeFileSync } from 'fs';
+import { PDFDocument, StandardFonts, rgb, PDFName, PDFString } from 'pdf-lib';
+import { writeFileSync, mkdirSync } from 'fs';
+import { dirname, join } from 'path';
 import { deflateRawSync, crc32 } from 'zlib';
 
 const outPath = process.argv[2];
@@ -149,6 +150,84 @@ writeFileSync(outPath.replace(/\.pdf$/i, '.epub'), zipMany([
   { name: 'OEBPS/ch1.xhtml', data: Buffer.from(ch1Xhtml, 'utf8') },
   { name: 'OEBPS/ch2.xhtml', data: Buffer.from(ch2Xhtml, 'utf8') },
 ]));
+
+// Hyperlink fixtures: a folder structure next to sample.pdf with links.pdf
+// exercising internal GoTo, Named NextPage, GoToR (with target page),
+// percent-encoded & raw UTF-8 Turkish relative URIs, /Launch to .udf,
+// /Win-only /Launch, missing target, blocked executable, and external https.
+{
+  const fixtureDir = dirname(outPath);
+  const docsDir = join(fixtureDir, 'docs');
+  mkdirSync(docsDir, { recursive: true });
+
+  const makeSimplePdf = async (pages) => {
+    const d = await PDFDocument.create();
+    const f = await d.embedFont(StandardFonts.Helvetica);
+    for (const label of pages) {
+      const pg = d.addPage([595, 842]);
+      pg.drawText(label, { x: 60, y: 760, size: 16, font: f });
+    }
+    return await d.save();
+  };
+
+  writeFileSync(join(docsDir, 'linked.pdf'), await makeSimplePdf([
+    'Linked Target Page 1',
+    'Linked Target Page 2 - GoToR lands here',
+  ]));
+  writeFileSync(join(docsDir, 'ek belge ş.pdf'), await makeSimplePdf([
+    'Turkish Linked Document OK',
+  ]));
+  writeFileSync(join(docsDir, 'readme.txt'), 'External linked text file\n', 'utf8');
+  writeFileSync(join(docsDir, 'blocked.bat'), '@echo off\necho blocked\n', 'utf8');
+
+  const linksDoc = await PDFDocument.create();
+  const lf = await linksDoc.embedFont(StandardFonts.Helvetica);
+  const lp1 = linksDoc.addPage([595, 842]);
+  const lp2 = linksDoc.addPage([595, 842]);
+  lp1.drawText('Hyperlink Index Page 1', { x: 60, y: 800, size: 16, font: lf });
+  lp2.drawText('Hyperlink Internal Target Page 2', { x: 60, y: 760, size: 16, font: lf });
+
+  const ctx = linksDoc.context;
+  const addLinkAnnot = (y, label, actionObj) => {
+    lp1.drawText(label, { x: 60, y: y + 5, size: 11, font: lf, color: rgb(0.15, 0.35, 0.85) });
+    const annot = ctx.obj({
+      Type: 'Annot',
+      Subtype: 'Link',
+      Rect: [55, y, 420, y + 22],
+      Border: [0, 0, 1],
+      C: [0.23, 0.44, 0.96],
+      A: actionObj,
+    });
+    const ref = ctx.register(annot);
+    const annots = lp1.node.Annots();
+    if (annots) annots.push(ref);
+    else lp1.node.set(PDFName.of('Annots'), ctx.obj([ref]));
+  };
+
+  addLinkAnnot(750, '1. Internal GoTo page 2', ctx.obj({ S: 'GoTo', D: ctx.obj([lp2.ref, PDFName.of('Fit')]) }));
+  addLinkAnnot(715, '2. Named NextPage', ctx.obj({ S: 'Named', N: PDFName.of('NextPage') }));
+  addLinkAnnot(680, '3. GoToR docs/linked.pdf p.2', ctx.obj({
+    S: 'GoToR',
+    F: PDFString.of('docs/linked.pdf'),
+    D: ctx.obj([1, PDFName.of('Fit')]),
+  }));
+  addLinkAnnot(645, '4. URI encoded Turkish', ctx.obj({ S: 'URI', URI: PDFString.of('docs/ek%20belge%20%C5%9F.pdf') }));
+  addLinkAnnot(610, '5. URI raw UTF-8 Turkish', ctx.obj({
+    S: 'URI',
+    URI: PDFString.of(Buffer.from('docs/ek belge ş.pdf', 'utf8').toString('latin1')),
+  }));
+  addLinkAnnot(575, '6. Launch sample.udf', ctx.obj({ S: 'Launch', F: PDFString.of('sample.udf') }));
+  addLinkAnnot(540, '7. Win-only Launch docs\\linked.pdf', ctx.obj({
+    S: 'Launch',
+    // PDF literal string syntax requires escaping a backslash as `\\`.
+    Win: ctx.obj({ F: PDFString.of('docs\\\\linked.pdf') }),
+  }));
+  addLinkAnnot(505, '8. Missing docs/does-not-exist.pdf', ctx.obj({ S: 'URI', URI: PDFString.of('docs/does-not-exist.pdf') }));
+  addLinkAnnot(470, '9. Blocked docs/blocked.bat', ctx.obj({ S: 'Launch', F: PDFString.of('docs/blocked.bat') }));
+  addLinkAnnot(435, '10. External https://example.com', ctx.obj({ S: 'URI', URI: PDFString.of('https://example.com') }));
+
+  writeFileSync(join(fixtureDir, 'links.pdf'), await linksDoc.save());
+}
 
 function zipMany(entries) {
   const locals = [];

@@ -31,6 +31,7 @@ import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.util.Base64;
+import android.webkit.MimeTypeMap;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
@@ -1128,10 +1129,70 @@ public class EgPdfPlugin extends Plugin {
     @PluginMethod
     public void openExternal(PluginCall call) {
         String url = call.getString("url", "");
-        if (url.startsWith("https://") || url.startsWith("http://")) {
-            getActivity().startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        if (url.startsWith("https://") || url.startsWith("http://")
+                || url.startsWith("mailto:") || url.startsWith("tel:")) {
+            try {
+                Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getActivity().startActivity(i);
+            } catch (Exception e) {
+                call.reject("Could not open link: " + e.getMessage());
+                return;
+            }
         }
         call.resolve();
+    }
+
+    @PluginMethod
+    public void statFile(PluginCall call) {
+        String path = call.getString("path", "");
+        JSObject res = new JSObject();
+        if (path == null || !path.startsWith("/")) {
+            res.put("exists", false);
+            call.resolve(res);
+            return;
+        }
+        File f = new File(path);
+        boolean exists = f.exists();
+        res.put("exists", exists);
+        res.put("isDirectory", exists && f.isDirectory());
+        res.put("isFile", exists && f.isFile());
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void openPath(PluginCall call) {
+        String path = call.getString("path", "");
+        if (path == null || !path.startsWith("/")) {
+            call.reject("Invalid file path");
+            return;
+        }
+        File f = new File(path);
+        if (!f.exists()) {
+            call.reject("File not found");
+            return;
+        }
+        String name = f.getName().toLowerCase();
+        if (name.endsWith(".apk") || name.endsWith(".sh") || name.endsWith(".exe")
+                || name.endsWith(".bat") || name.endsWith(".cmd")) {
+            call.reject("Blocked unsafe link target: " + f.getName());
+            return;
+        }
+        try {
+            Uri uri = FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", f);
+            String ext = "";
+            int dot = name.lastIndexOf('.');
+            if (dot >= 0 && dot + 1 < name.length()) ext = name.substring(dot + 1);
+            String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (mime == null || mime.isEmpty()) mime = "*/*";
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, mime);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            getActivity().startActivity(i);
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Could not open linked file: " + e.getMessage());
+        }
     }
 
     private String appVersion() {

@@ -3,6 +3,126 @@ const path = require('path');
 const fs = require('fs');
 const https = require('https');
 const { homedir } = require('os');
+const { fileURLToPath } = require('url');
+
+const EXTERNAL_URL_RE = /^(https?|mailto|tel|ftp):/i;
+const IN_APP_EXTS = new Set(['.pdf', '.udf', '.epub']);
+const BLOCKED_LINK_EXTS = new Set([
+  '.exe', '.bat', '.cmd', '.com', '.msi', '.msp', '.ps1', '.psm1',
+  '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.scr', '.pif',
+  '.hta', '.cpl', '.reg', '.lnk', '.jar', '.sh', '.command', '.app',
+  '.dmg', '.pkg', '.apk', '.gadget', '.inf', '.msc', '.vb', '.vxd',
+]);
+
+function safeDecodeURI(s) {
+  try { return decodeURIComponent(s); } catch { return s; }
+}
+
+function normalizePdfFilePath(raw, baseDir) {
+  let s = String(raw || '').trim();
+  if (!s) return { error: 'Empty link target' };
+
+  if (/^file:/i.test(s)) {
+    try {
+      s = fileURLToPath(s);
+    } catch {
+      // Fallback for malformed relative file URLs (e.g. file:other.pdf or file://other.pdf)
+      let rest = s.replace(/^file:(?:\/\/)?/i, '');
+      rest = safeDecodeURI(rest);
+      if (process.platform === 'win32') {
+        if (/^\/[A-Za-z]:[\\/]/.test(rest)) rest = rest.slice(1);
+        else if (/^\/[A-Za-z]\//.test(rest)) rest = `${rest[1]}:${rest.slice(2)}`;
+      }
+      s = rest;
+    }
+  }
+
+  // PDF device-independent drive path on Windows: /C/folder/doc.pdf -> C:\folder\doc.pdf
+  if (process.platform === 'win32') {
+    if (/^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1);
+    else if (/^\/[A-Za-z](?:\/|$)/.test(s)) s = `${s[1]}:${s.slice(2).replace(/\//g, '\\')}`;
+  }
+
+  // Normalize slashes for the current platform
+  s = s.replace(/[\\/]+/g, path.sep);
+
+  if (!path.isAbsolute(s)) {
+    if (!baseDir) {
+      return { error: 'Cannot resolve relative link — the source document has no folder path.' };
+    }
+    return { resolved: path.resolve(baseDir, s) };
+  }
+  return { resolved: path.normalize(s) };
+}
+
+function resolveLocalLink(basePath, rawTarget) {
+  const raw = String(rawTarget || '').trim();
+  if (!raw) return { ok: false, error: 'Empty link target.' };
+  const baseDir = basePath ? path.dirname(basePath) : null;
+
+  const candidates = [];
+  const pushUnique = (pathStr, fragment = null) => {
+    if (!pathStr) return;
+    if (candidates.some((c) => c.pathStr === pathStr && c.fragment === fragment)) return;
+    candidates.push({ pathStr, fragment });
+  };
+
+  const hashIdx = raw.indexOf('#');
+  if (hashIdx >= 0) {
+    const before = raw.slice(0, hashIdx);
+    const frag = raw.slice(hashIdx + 1) || null;
+    pushUnique(safeDecodeURI(before), frag);
+    pushUnique(before, frag);
+    // In case a filename literally contains `#`
+    pushUnique(safeDecodeURI(raw), null);
+    pushUnique(raw, null);
+  } else {
+    pushUnique(safeDecodeURI(raw), null);
+    pushUnique(raw, null);
+  }
+
+  let firstResolved = null;
+  let lastNoBaseError = null;
+  for (const cand of candidates) {
+    const norm = normalizePdfFilePath(cand.pathStr, baseDir);
+    if (norm.error) {
+      lastNoBaseError = norm.error;
+      continue;
+    }
+    const resolved = norm.resolved;
+    if (!firstResolved) firstResolved = resolved;
+    let st;
+    try {
+      st = fs.statSync(resolved);
+    } catch {
+      continue;
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    if (!st.isDirectory() && BLOCKED_LINK_EXTS.has(ext)) {
+      return {
+        ok: false,
+        blocked: true,
+        filePath: resolved,
+        error: `Blocked executable or unsafe link target: ${path.basename(resolved)}`,
+      };
+    }
+    if (st.isFile() && IN_APP_EXTS.has(ext)) {
+      return { ok: true, kind: 'in-app', filePath: resolved, fragment: cand.fragment };
+    }
+    return { ok: true, kind: 'external-file', filePath: resolved };
+  }
+
+  if (!firstResolved && lastNoBaseError) {
+    return { ok: false, error: lastNoBaseError };
+  }
+  const display = firstResolved ? path.basename(firstResolved) : raw;
+  return {
+    ok: false,
+    notFound: true,
+    resolvedPath: firstResolved || null,
+    error: `Linked file not found: ${display}`,
+  };
+}
 
 // ---- self-update ------------------------------------------------------------
 // The *only* network access in egPDF, and it touches nothing but GitHub: it
@@ -244,10 +364,10 @@ function createWindow() {
   // External links in PDFs open in the default browser, never in-app.
   mainWindow.webContents.on('will-navigate', (e, url) => {
     e.preventDefault();
-    if (/^https?:/i.test(url)) shell.openExternal(url);
+    if (EXTERNAL_URL_RE.test(url)) shell.openExternal(url);
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/i.test(url)) shell.openExternal(url);
+    if (EXTERNAL_URL_RE.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
 
@@ -492,7 +612,23 @@ ipcMain.handle('ocr:recognize', async (_e, pngData, mode) => {
 
 ipcMain.handle('app:version', () => app.getVersion());
 ipcMain.handle('shell:open-external', (_e, url) => {
-  if (/^https?:/i.test(url)) shell.openExternal(url);
+  if (EXTERNAL_URL_RE.test(url)) shell.openExternal(url);
+});
+ipcMain.handle('link:resolve', (_e, basePath, rawTarget) => resolveLocalLink(basePath, rawTarget));
+ipcMain.handle('shell:open-path', async (_e, filePath) => {
+  try {
+    if (typeof filePath !== 'string' || !filePath) return { ok: false, error: 'Invalid file path.' };
+    const resolved = path.resolve(filePath);
+    const st = fs.statSync(resolved);
+    const ext = path.extname(resolved).toLowerCase();
+    if (!st.isDirectory() && BLOCKED_LINK_EXTS.has(ext)) {
+      return { ok: false, error: `Blocked executable or unsafe link target: ${path.basename(resolved)}` };
+    }
+    const err = await shell.openPath(resolved);
+    return { ok: !err, error: err || null };
+  } catch (e) {
+    return { ok: false, error: e?.message || 'Could not open linked file.' };
+  }
 });
 
 ipcMain.handle('update:check', () => checkForUpdate());

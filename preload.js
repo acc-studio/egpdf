@@ -29,6 +29,8 @@ contextBridge.exposeInMainWorld('native', {
   printNow: (opts) => ipcRenderer.invoke('print:go', opts),
   getVersion: () => ipcRenderer.invoke('app:version'),
   openExternal: (url) => ipcRenderer.invoke('shell:open-external', url),
+  resolveLink: (basePath, rawTarget) => ipcRenderer.invoke('link:resolve', basePath, rawTarget),
+  openPath: (filePath) => ipcRenderer.invoke('shell:open-path', filePath),
   // Self-update. The only network access in the app: it talks to GitHub for a
   // version number and (on request) the installer — never document data.
   update: {

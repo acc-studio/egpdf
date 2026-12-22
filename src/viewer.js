@@ -1,5 +1,13 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import { mountEditLayer, commitActiveTextEdits, noteInitials, noteHue, formatNoteDate } from './edits.js';
+import {
+  decodePdfString,
+  isDangerousScheme,
+  classifyLink,
+  parseRemoteFragment,
+  formatLinkTooltip,
+  recoverWinLaunchTargets,
+} from './links.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = './dist/pdf.worker.min.mjs';
 
@@ -47,7 +55,25 @@ class MiniLinkService {
   }
   getDestinationHash() { return '#'; }
   getAnchorUrl() { return '#'; }
-  addLinkAttributes(link, url) { link.href = url; }
+  addLinkAttributes(link, url, newWindow = false) {
+    const info = classifyLink(url);
+    link.rel = 'noopener noreferrer';
+    const tip = formatLinkTooltip(url);
+    if (tip) link.title = tip;
+    link.dataset.egpdfHref = url;
+    if (info.kind === 'external') {
+      link.href = info.url;
+      link.target = '_blank';
+    } else {
+      link.href = '#';
+    }
+    link.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.view.onOpenLink(url, { newWindow: !!newWindow, tab: this.view.tab });
+      return false;
+    };
+  }
   async goToDestination(dest) {
     try {
       const pdf = this.view.pdf;
@@ -56,11 +82,38 @@ class MiniLinkService {
       const ref = explicit[0];
       const pageIndex = typeof ref === 'object' && ref !== null
         ? await pdf.getPageIndex(ref) : ref;
-      this.view.scrollToPage(pageIndex + 1);
+      if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pdf.numPages) return;
+      const pageNum = pageIndex + 1;
+      let cssOffsetY = 0;
+      const modeName = explicit[1]?.name;
+      let topPdf = null;
+      if (modeName === 'XYZ' && typeof explicit[3] === 'number' && Number.isFinite(explicit[3])) {
+        topPdf = explicit[3];
+      } else if ((modeName === 'FitH' || modeName === 'FitBH') && typeof explicit[2] === 'number' && Number.isFinite(explicit[2])) {
+        topPdf = explicit[2];
+      }
+      if (topPdf !== null && !this.view.isBookMode()) {
+        const size = this.view.baseSizes[pageIndex];
+        if (size) {
+          const page = await pdf.getPage(pageNum);
+          const vp = page.getViewport({ scale: this.view.scale });
+          const [, vy] = vp.convertToViewportPoint(0, topPdf);
+          cssOffsetY = Math.max(0, Math.min(vp.height, vy));
+        }
+      }
+      this.view.scrollToPage(pageNum, cssOffsetY);
     } catch { /* broken destination — ignore */ }
   }
   goToPage(n) { this.view.scrollToPage(n); }
-  executeNamedAction() {}
+  executeNamedAction(action) {
+    switch (action) {
+      case 'NextPage': this.view.stepPage(1); break;
+      case 'PrevPage': this.view.stepPage(-1); break;
+      case 'FirstPage': this.view.scrollToPage(1); break;
+      case 'LastPage': this.view.scrollToPage(this.view.holders.length); break;
+      default: break;
+    }
+  }
   executeSetOCGState() {}
 }
 
@@ -77,6 +130,7 @@ export class DocView {
     this.onScroll = opts.onScroll || (() => {});
     this.onSpreadChange = opts.onSpreadChange || (() => {});
     this.onToggleBookmark = opts.onToggleBookmark || (() => {});
+    this.onOpenLink = opts.onOpenLink || (() => {});
     this.viewMode = opts.viewMode === 'book' ? 'book' : 'scroll';
     this.coverPage = !!opts.coverPage;
     this.spreads = [];
@@ -626,6 +680,20 @@ export class DocView {
     }
   }
 
+  async navigateToFragment(fragment) {
+    const parsed = parseRemoteFragment(fragment);
+    if (!parsed) return false;
+    if (parsed.page) {
+      this.scrollToPage(parsed.page);
+      return true;
+    }
+    if (parsed.dest) {
+      await this.linkService.goToDestination(parsed.dest);
+      return true;
+    }
+    return false;
+  }
+
   scrollToPage(n, cssOffsetY = 0) {
     n = Math.min(this.holders.length, Math.max(1, n));
     if (this.isBookMode()) {
@@ -634,6 +702,8 @@ export class DocView {
       return;
     }
     this.el.scrollTop = this.holders[n - 1].offsetTop - 16 + cssOffsetY;
+    this.trackCurrentPage();
+    this.renderVisible();
   }
 
   // Step one page down (+1) or up (-1). Stepping up from the middle of a page
@@ -717,6 +787,38 @@ export class DocView {
       try {
         const annotations = await page.getAnnotations({ intent: 'display' });
         if (annotations.length) {
+          // Promote relative/local file links (pdf.js leaves `url` undefined
+          // and stores the raw target in `unsafeUrl`) so LinkAnnotationElement
+          // actually renders an <a> element. Also lazily recover `/Win`-only
+          // `/Launch` / `/GoToR` link actions that lack a top-level `/F`.
+          const isLinkAnnot = (a) =>
+            a.subtype === 'Link' || a.annotationType === 2;
+          const normalized = annotations.map((a) => {
+            if (!isLinkAnnot(a) || a.url || !a.unsafeUrl) return a;
+            const decoded = decodePdfString(a.unsafeUrl).trim();
+            if (!decoded || isDangerousScheme(decoded)) return a;
+            return { ...a, url: decoded };
+          });
+          const orphanIds = [];
+          for (const a of normalized) {
+            if (isLinkAnnot(a) && !a.url && !a.unsafeUrl && !a.dest && !a.action
+              && !a.attachment && !a.setOCGState && !a.resetForm && a.id) {
+              orphanIds.push(a.id);
+            }
+          }
+          if (orphanIds.length) {
+            const recovered = await recoverWinLaunchTargets(this.tab, orphanIds);
+            if (recovered.size) {
+              for (let i = 0; i < normalized.length; i++) {
+                const a = normalized[i];
+                const target = a.id && recovered.get(a.id);
+                if (target && !isDangerousScheme(target)) {
+                  normalized[i] = { ...a, url: target };
+                }
+              }
+            }
+          }
+          if (myEpoch !== this.epoch) { retry = true; return; }
           const annotDiv = document.createElement('div');
           annotDiv.className = 'annotationLayer';
           holder.appendChild(annotDiv);
@@ -730,7 +832,7 @@ export class DocView {
             structTreeLayer: null,
           });
           await layer.render({
-            annotations,
+            annotations: normalized,
             imageResourcesPath: './dist/images/',
             renderForms: true,
             linkService: this.linkService,

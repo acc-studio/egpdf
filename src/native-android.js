@@ -141,7 +141,84 @@ export function createNativeAndroid() {
     },
 
     async getVersion() { return (await EgPdf.getVersion()).version; },
-    openExternal(url) { if (/^https?:/i.test(url)) EgPdf.openExternal({ url }); },
+    openExternal(url) { if (/^(https?|mailto|tel):/i.test(url)) EgPdf.openExternal({ url }); },
+    async resolveLink(basePath, rawTarget) {
+      const raw = String(rawTarget || '').trim();
+      if (!raw) return { ok: false, error: 'Empty link target.' };
+      if (!basePath || !basePath.startsWith('/')) {
+        const name = raw.split('#')[0].replace(/\\/g, '/').split('/').pop() || raw;
+        return {
+          ok: false,
+          error: `Cannot resolve relative link "${name}" — open the document from device storage.`,
+        };
+      }
+      const IN_APP = new Set(['.pdf', '.udf', '.epub']);
+      const BLOCKED = new Set([
+        '.exe', '.bat', '.cmd', '.com', '.msi', '.ps1', '.vbs', '.js', '.sh', '.apk',
+      ]);
+      const safeDec = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+      const normalizePosix = (p) => {
+        const parts = p.split('/');
+        const stack = [];
+        for (const seg of parts) {
+          if (!seg || seg === '.') continue;
+          if (seg === '..') stack.pop();
+          else stack.push(seg);
+        }
+        return '/' + stack.join('/');
+      };
+      const baseDir = basePath.slice(0, Math.max(0, basePath.lastIndexOf('/'))) || '/';
+      const hashIdx = raw.indexOf('#');
+      const candidates = [];
+      const push = (pathStr, fragment = null) => {
+        if (!pathStr) return;
+        if (!candidates.some((c) => c.pathStr === pathStr && c.fragment === fragment)) {
+          candidates.push({ pathStr, fragment });
+        }
+      };
+      if (hashIdx >= 0) {
+        const before = raw.slice(0, hashIdx);
+        const frag = raw.slice(hashIdx + 1) || null;
+        push(safeDec(before), frag);
+        push(before, frag);
+        push(safeDec(raw), null);
+        push(raw, null);
+      } else {
+        push(safeDec(raw), null);
+        push(raw, null);
+      }
+      let firstResolved = null;
+      for (const c of candidates) {
+        let p = c.pathStr;
+        if (/^file:/i.test(p)) p = safeDec(p.replace(/^file:(?:\/\/)?/i, ''));
+        p = p.replace(/\\/g, '/');
+        const resolved = p.startsWith('/') ? normalizePosix(p) : normalizePosix(`${baseDir}/${p}`);
+        if (!firstResolved) firstResolved = resolved;
+        try {
+          const st = await EgPdf.statFile({ path: resolved });
+          if (!st?.exists) continue;
+          const base = resolved.split('/').pop() || resolved;
+          const ext = (base.match(/\.[^./]+$/)?.[0] || '').toLowerCase();
+          if (!st.isDirectory && BLOCKED.has(ext)) {
+            return { ok: false, blocked: true, error: `Blocked unsafe link target: ${base}` };
+          }
+          if (!st.isDirectory && IN_APP.has(ext)) {
+            return { ok: true, kind: 'in-app', filePath: resolved, fragment: c.fragment };
+          }
+          return { ok: true, kind: 'external-file', filePath: resolved };
+        } catch { /* try next candidate */ }
+      }
+      const display = (firstResolved || raw).split('/').pop() || raw;
+      return { ok: false, notFound: true, error: `Linked file not found: ${display}` };
+    },
+    async openPath(filePath) {
+      try {
+        await EgPdf.openPath({ path: filePath });
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, error: String(e?.message || e) };
+      }
+    },
 
     // Self-update: the plugin talks to GitHub (latest release version, then the
     // egPDF.apk asset on request) — never with document data.

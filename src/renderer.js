@@ -1,5 +1,6 @@
 import { applyIcons } from './icons.js';
 import { DocView, loadPdf, extractPdfOutline } from './viewer.js';
+import { classifyLink, safeDecodeURIComponent } from './links.js';
 import {
   editState, setTool, onEditsChanged, onToolChanged, onOcrArea,
   undoLast, deleteSelected, clearSelection, applyTextSize, applyFontFamily,
@@ -124,6 +125,7 @@ function makeView(tab, rootEl, extraOpts = {}) {
       for (const cb of spreadListeners) cb(tab);
     },
     onToggleBookmark: (targetPage) => handleToggleBookmark(tab, targetPage),
+    onOpenLink: (url, linkOpts) => handleOpenLink(tab, url, linkOpts),
   });
 }
 
@@ -347,11 +349,135 @@ function hydrateJournalEdits(tab) {
   }
 }
 
-async function openBytes(bytes, name, filePath = null) {
+function sameLocalPath(a, b) {
+  if (!a || !b) return false;
+  let na = String(a).replace(/\\/g, '/');
+  let nb = String(b).replace(/\\/g, '/');
+  const winLike = /^[A-Za-z]:\//.test(na) || /^[A-Za-z]:\//.test(nb) || String(a).includes('\\') || String(b).includes('\\');
+  if (winLike) {
+    na = na.toLowerCase();
+    nb = nb.toLowerCase();
+  }
+  return na === nb;
+}
+
+function linkBasename(raw) {
+  const withoutFrag = String(raw || '').split('#')[0];
+  const decoded = safeDecodeURIComponent(withoutFrag).replace(/\\/g, '/');
+  return decoded.split('/').pop() || decoded;
+}
+
+async function handleOpenLink(sourceTab, rawUrl) {
+  const info = classifyLink(rawUrl);
+  if (info.kind === 'invalid') return;
+  if (info.kind === 'blocked') {
+    setStatus(info.reason, true);
+    return;
+  }
+  if (info.kind === 'internal-fragment') {
+    await sourceTab?.view?.navigateToFragment(info.fragment);
+    return;
+  }
+  if (info.kind === 'external') {
+    native.openExternal(info.url);
+    return;
+  }
+
+  // Local / relative link (file:, /GoToR, /Launch, relative /URI)
+  const basePath = sourceTab?.filePath || sourceTab?.sourcePath || null;
+  let res;
+  try {
+    res = await native.resolveLink?.(basePath, info.target);
+  } catch (e) {
+    setStatus(`Could not resolve link: ${e?.message || e}`, true);
+    return;
+  }
+
+  if (res?.ok && res.kind === 'in-app') {
+    let targetTab = tabs.find((t) =>
+      sameLocalPath(t.filePath, res.filePath) || sameLocalPath(t.sourcePath, res.filePath));
+    if (targetTab) {
+      activateTab(targetTab);
+    } else {
+      try {
+        const buf = await native.readFile(res.filePath);
+        const name = res.filePath.split(/[\\/]/).pop() || 'document.pdf';
+        targetTab = await openBytes(new Uint8Array(buf), name, res.filePath);
+      } catch (e) {
+        setStatus(`Could not open ${res.filePath}: ${e?.message || e}`, true);
+        return;
+      }
+    }
+    if (targetTab && res.fragment) {
+      await targetTab.view.navigateToFragment(res.fragment);
+    }
+    return;
+  }
+
+  if (res?.ok && res.kind === 'in-app-url') {
+    let targetTab = tabs.find((t) => t.sourcePath === res.url);
+    if (targetTab) {
+      activateTab(targetTab);
+    } else {
+      try {
+        const resp = await fetch(res.url, { credentials: 'include' });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const name = linkBasename(res.url) || 'document.pdf';
+        targetTab = await openBytes(bytes, name, null, res.url);
+      } catch (e) {
+        setStatus(`Could not open ${res.url}: ${e?.message || e}`, true);
+        return;
+      }
+    }
+    if (targetTab && res.fragment) {
+      await targetTab.view.navigateToFragment(res.fragment);
+    }
+    return;
+  }
+
+  if (res?.ok && res.kind === 'external-file') {
+    const out = await native.openPath?.(res.filePath);
+    const name = res.filePath.split(/[\\/]/).pop() || res.filePath;
+    if (out && out.ok === false) {
+      setStatus(out.error || `Could not open ${name}`, true);
+    } else {
+      setStatus(`Opened ${name}`);
+    }
+    return;
+  }
+
+  if (res?.ok && res.kind === 'external-url') {
+    native.openExternal(res.url);
+    return;
+  }
+
+  if (res?.code === 'web-no-fs') {
+    const wantName = linkBasename(info.target).toLowerCase();
+    const fragIdx = info.target.indexOf('#');
+    const frag = fragIdx >= 0 ? info.target.slice(fragIdx + 1) : null;
+    const match = wantName && tabs.find((t) => {
+      const title = (t.title || '').toLowerCase();
+      const srcName = (t.sourcePath || '').split(/[\\/]/).pop().toLowerCase();
+      return title === wantName || srcName === wantName;
+    });
+    if (match) {
+      activateTab(match);
+      if (frag) await match.view.navigateToFragment(frag);
+      return;
+    }
+    setStatus(res.error || `Browsers cannot open sibling local file: ${linkBasename(info.target)}`, true);
+    return;
+  }
+
+  setStatus(res?.error || `Could not open link: ${info.target}`, true);
+}
+
+async function openBytes(bytes, name, filePath = null, sourcePathOverride = null) {
   let data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   // EPUB books (.epub) and UYAP documents (.udf) are laid out into a PDF on
   // open; filePath is cleared so Save writes a new PDF rather than overwriting.
-  let sourcePath = filePath;
+  let sourcePath = sourcePathOverride || filePath;
   let fromUdf = false;
   let fromEpub = false;
   let epubBytes = null;
@@ -453,6 +579,7 @@ async function openBytes(bytes, name, filePath = null) {
   else if (fromEpub) setStatus(`${epubRes.meta?.title || name} · ${pdf.numPages} pages`);
   else if (password) setStatus(`${name}: unlocked — saving keeps it password-protected`);
   else if (droppedRestrictions) setStatus(`${name}: had permission restrictions (no open password) — they are not kept when you save`);
+  return tab;
 }
 
 // Decrypt an encrypted PDF, asking for its password when the file needs one.
@@ -1915,7 +2042,7 @@ native.testConfig?.().then((cfg) => { if (cfg) window.testMode = true; });
 
 // Programmatic open hook — used by the web build's smoke test and available
 // to anything embedding the app.
-window.egpdfOpenBytes = (bytes, name) => openBytes(bytes, name);
+window.egpdfOpenBytes = (bytes, name, sourceUrl = null) => openBytes(bytes, name, null, sourceUrl);
 
 // Shell hooks for the phone layout (mobile-ui.js): it renders its own chrome
 // around the same tabs, panes and tools.
@@ -1977,6 +2104,8 @@ setTool('select');
 import('./autotest.js').then((m) =>
   m.maybeRunAutotest({
     getActive: () => active,
+    getTabs: () => tabs,
+    activateTab,
     openPaths,
     diskBytes,
     passwordCommand,
